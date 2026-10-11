@@ -23,7 +23,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      # The AppImage step sets the work log server's rpath with patchelf 0.8,
+      # and a server compiled by Bun 1.4.3 crashes once patched. 1.4.2's runs.
       - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
         with:
