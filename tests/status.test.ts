@@ -96,6 +96,7 @@ test("in progress: running sessions and subagents with what each is on, and item
     { session_id: "live", event: "UserPromptSubmit", prompt: '<agent-message from="a1">\nDone.', ts: ago(5 * MIN) },
     { session_id: "live", event: "UserPromptSubmit", prompt: "[Image #9]", ts: ago(5 * MIN) },
     { session_id: "live", tool: "Read", ts: ago(1 * MIN) },
+    { session_id: "live", tool: "Edit", path: join(repo, "tests/cache.test.ts"), ts: ago(1 * MIN) },
     { session_id: "live", event: "SubagentStart", agent_id: "a1", agent_type: "Explore", delegated: "Research hook payloads", ts: ago(4 * MIN) },
     // Finished.
     { session_id: "live", event: "SubagentStart", agent_id: "a2", agent_type: "Plan", ts: ago(5 * MIN) },
@@ -114,7 +115,7 @@ test("in progress: running sessions and subagents with what each is on, and item
 
   const s = readStatus(repo);
   const rows = s.now.map((w) => [w.agent, w.subagent, w.title, w.source, w.live]);
-  expect(rows).toContainEqual(["Claude Code", null, "fix the flaky test", "prompt", true]);
+  expect(rows).toContainEqual(["Claude Code", null, "Editing tests/cache.test.ts", "work", true]);
   expect(rows).toContainEqual(["Claude Code", "Explore", "Research hook payloads", "task", true]);
   expect(rows).toContainEqual(["Codex", null, "Add the Status section", "item", true]);
   expect(rows).toContainEqual(["Claude Code", null, "Port to Tauri", "item", false]);
@@ -123,24 +124,31 @@ test("in progress: running sessions and subagents with what each is on, and item
   expect(s.now.find((w) => w.item === doing.id)!.session).toBe("doer");
 
   const text = statusText(s, "live");
-  expect(text).toContain('- this session, started 6 min ago: "fix the flaky test"');
+  expect(text).toContain("- this session, started 6 min ago: Editing tests/cache.test.ts");
+  expect(text).not.toContain("fix the flaky test");
   expect(text).toContain("- Explore subagent of this session, started 4 min ago: Research hook payloads");
   expect(text).toContain(`- Codex, started just now: Add the Status section, item ${doing.id}`);
   expect(text).toContain(`- Port to Tauri, item ${left.id}, marked in progress just now by Claude Code`);
   expect(text).toContain("marked in progress just now by the person");
 }, 30_000);
 
-test("a session's title is the goal its agent recorded since the last prompt, else that prompt", () => {
+test("a session's title is the goal its agent recorded since the last prompt, else what it has done, never the prompt", () => {
   const repo = gitRepo({ commit: true });
   writeCapture(repo, [
     { session_id: "s9", event: "UserPromptSubmit", prompt: "ye my bad just a wirte a new compaciton langauge with focus on", ts: ago(5 * MIN) },
-    { session_id: "s9", tool: "Read", ts: ago(1 * MIN) },
+    { session_id: "s9", tool: "Read", ts: ago(3 * MIN) },
   ]);
   const title = () => readStatus(repo).now.map((w) => [w.title, w.source]);
-  expect(title()).toEqual([["ye my bad just a wirte a new compaciton langauge with focus on", "prompt"]]);
+  // Only read so far: nothing to name it by, and the prompt isn't shown.
+  expect(title()).toEqual([[null, null]]);
+  writeCapture(repo, [
+    { session_id: "s9", tool: "Bash", command: "ls protocol", ts: ago(2 * MIN) },
+    { session_id: "s9", tool: "Bash", command: "bun test tests/recovery.test.ts", ts: ago(2 * MIN) },
+  ]);
+  expect(title()).toEqual([["Running `bun test tests/recovery.test.ts`", "work"]]);
   // A goal from before the prompt was for something else.
   appendRecord(repo, rec({ session: { agent: "claude-code", run_id: "s9" }, intent: { goal: "Fix the old thing" }, ts: ago(9 * MIN) }));
-  expect(title()[0]![1]).toBe("prompt");
+  expect(title()[0]![1]).toBe("work");
   appendRecord(repo, rec({ session: { agent: "claude-code", run_id: "s9" }, intent: { goal: "Write the compaction summary" }, ts: ago(2 * MIN) }));
   expect(title()).toEqual([["Write the compaction summary", "goal"]]);
 });

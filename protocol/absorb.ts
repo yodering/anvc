@@ -375,7 +375,10 @@ export function applyPlan(repo: string, plan: Plan, actor: Actor): { ids: string
     if (before && byPerson(repo, before.id)) continue;
     if (!before && newParts >= NEW_PARTS) continue;
     try {
-      const body = { map: { part: before?.part ?? m.part, does: m.does, ...(m.layer ? { layer: m.layer } : {}), owns, reads: m.reads, feeds: [], decisions: [] }, ...(before ? { supersedes: before.id } : {}) };
+      // What feeds the part and the decisions an agent recorded on it come from
+      // the code and the sessions behind it, which a summary of prompts can't
+      // see, so they carry over: an update used to empty them.
+      const body = { map: { part: before?.part ?? m.part, does: m.does, ...(m.layer ? { layer: m.layer } : {}), owns, reads: m.reads, feeds: before?.feeds ?? [], decisions: before?.decisions ?? [] }, ...(before ? { supersedes: before.id } : {}) };
       ids.push(appendKept(repo, body as never, `Map: ${before?.part ?? m.part}`, "From the sessions.", actor, defaultTier(repo)).id);
       titles.push(`Map: ${before?.part ?? m.part}`);
       if (!before) newParts++;

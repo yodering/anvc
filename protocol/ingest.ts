@@ -12,6 +12,7 @@ import { isAbsolute, join } from "node:path";
 import { appendRecord, canonical, contentUlid, readRecords, MAX_RECORD_BYTES, type Action, type CheckpointRecord } from "./record";
 import { shellPaths } from "./shell-paths";
 import { headTail, inRepo, isRepo } from "./rawlog";
+import { failureLine } from "./search";
 
 export interface CaptureEvent {
   anvc_capture: 0;
@@ -164,7 +165,8 @@ export function toRecords(
       } else if (event.tool === "Bash" && event.command) {
         actions.push({ kind: "shell", command: event.command.slice(0, 512), ts: event.ts });
         if (event.ok === false) {
-          failures.push(`failed: ${event.command.slice(0, 200)}`);
+          const why = failureLine(event.command, event.output ?? "");
+          failures.push(`failed: ${event.command.slice(0, 200)}${why ? ` → ${why.slice(0, 200)}` : ""}`);
           // What actually printed, not a paraphrase of it. A scraped record
           // could previously say only that a command failed, which is the one
           // thing a reader can already guess; the output is what settles

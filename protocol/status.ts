@@ -27,6 +27,9 @@ import { allGoals, goalOf, readGoals } from "./goals";
 import { fit, printable, remoteOf, withIndex } from "./query";
 import { readPolicy } from "./policy";
 import { captureRows, lastDays } from "./rawlog";
+import { editedFiles } from "./evidence";
+import { commandKey } from "./repeats";
+import type { CaptureEvent } from "./ingest";
 import { scrub } from "./scrub";
 import { defaultTier, ITEM_STATES, readRecords, tierOf, ULID, type CheckpointRecord, type ItemState, type Tier } from "./record";
 import { appendKept, type Actor } from "./results";
@@ -143,8 +146,8 @@ const LIVE_MS = 30 * 60_000;
 
 export interface Working {
   title: string | null;
-  /** Where the title came from: an item marked doing, the task a subagent was given, or the last thing the person asked. */
-  source: "item" | "task" | "goal" | "prompt" | null;
+  /** Where the title came from: an item marked doing, the task a subagent was given, a goal its agent recorded, or what it has done since it was last asked. */
+  source: "item" | "task" | "goal" | "work" | null;
   item: string | null;
   goal: string | null;
   /** The agent, "You" for an item the person marked. */
@@ -185,12 +188,21 @@ const fromItem = (i: Item): Omit<Working, "agent" | "live"> =>
  * when its session is, it has a SubagentStart and no SubagentStop, and, when
  * its own tool calls carry its id, one of them is that recent too. What it's
  * on is the item it marked doing, else the task it was given, else the goal
- * it recorded since the person last asked it something, else that request. Items marked doing whose session isn't running
+ * it recorded since the person last asked it something, else the files it edits or the command it runs. Items marked doing whose session isn't running
  * are listed after, as the agent or person left them.
  *
  * Only the last two days of the log are read, so a session older than that
  * reads as starting two days ago. Only Claude Code's hooks report subagents.
  */
+/** What a session has done since it was last asked, in a few words: the files it edits, else the last command it ran. */
+function doingSince(rows: CaptureEvent[], root: string): string | null {
+  const own = rows.filter((r) => !r.agent_id);
+  const edited = editedFiles(own, root);
+  if (edited.length) return `Editing ${edited.at(-1)}${edited.length > 1 ? ` and ${edited.length - 1} more` : ""}`;
+  const ran = own.findLast((r) => r.tool === "Bash" && r.command && commandKey(r.command));
+  return ran ? `Running \`${firstLine(ran.command!).slice(0, 80)}\`` : null;
+}
+
 function working(root: string, items: Item[], now: number, db?: Database): Working[] {
   const rows = captureRows(root, undefined, lastDays(2, now)).filter((r) => r.session_id).sort((a, b) => a.ts.localeCompare(b.ts));
   const doing = items.filter((i) => i.state === "doing").sort((a, b) => b.since.localeCompare(a.since));
@@ -212,8 +224,13 @@ function working(root: string, items: Item[], now: number, db?: Database): Worki
       // the prompt does, which is often dictated and cut off mid-sentence.
       const goal = asked && db ? (db.prepare(`SELECT intent FROM records WHERE run_id = ? AND ts > ? AND intent_source = 'authored' AND result IS NULL
         ORDER BY ts DESC LIMIT 1`).get(session, asked.ts) as { intent: string } | null)?.intent : undefined;
+      // Without one, what it has done since. The prompt itself is the
+      // person's words, dictated, cut off and sometimes sworn at: shown as a
+      // title, "wait this is adhernece paper tf r u talking about..." named a
+      // session's work in the briefing of every session after it.
+      const work = goal ? null : doingSince(list.filter((r) => !asked || r.ts >= asked.ts), root);
       out.push({
-        title: goal ? firstLine(goal) : asked ? firstLine(asked.prompt!) : null, source: goal ? "goal" : asked ? "prompt" : null, item: null, goal: null,
+        title: goal ? firstLine(goal) : work, source: goal ? "goal" : work ? "work" : null, item: null, goal: null,
         agent, subagent: null, session, since: asked?.ts ?? list[0]!.ts, live: true, from: null,
       });
     }
@@ -407,14 +424,14 @@ function ago(ts: string, now: number): string {
   return d === 1 ? "yesterday" : `${d} days ago`;
 }
 
-/** Text written elsewhere is quoted and says where it came from; a prompt is the person's words, quoted. */
+/** Text written elsewhere is quoted and says where it came from. */
 const quote = (text: string, from: string | null) => (from ? `"${printable(text)}" (from ${from})` : printable(text));
 
 function lines(s: Status, session: string | null, now: number): { now: string[]; done: string[]; next: string[] } {
   const goal = (id: string | null) => (id && s.goals[id] ? ` (for ${printable(s.goals[id]!)})` : "");
   return {
     now: s.now.map((w) => {
-      const title = w.source === "prompt" ? `"${w.title}"` : w.title ?? "no task stated";
+      const title = w.title ?? "no task stated";
       const item = w.item ? `${goal(w.goal)}, item ${w.item}` : "";
       if (!w.live) return `- ${quote(title, w.from)}${item}, marked in progress ${ago(w.since, now)}${w.from ? "" : ` by ${w.agent === "You" ? "the person" : printable(w.agent)}`}`;
       const who = w.subagent ? `${w.subagent} subagent${w.session === session ? " of this session" : ` of ${w.agent}`}`
@@ -489,7 +506,7 @@ export const STATUS_TOOLS = [
       type: "object",
       properties: {
         id: { type: "string", description: "To change an item: its id, from anvc_status. Leave it out to add one." },
-        title: { type: "string", description: "To add: what was asked for, in one line under 200 characters. To change: a new title." },
+        title: { type: "string", description: "To add: the work, in your own words like a commit subject, not the person's message; one line under 200 characters. To change: a new title." },
         state: { type: "string", enum: [...ITEM_STATES], description: "next: not started. doing: you're on it. done: finished. dropped: no longer wanted. A new item starts as next." },
         goal: { type: "string", description: "The id of the goal it's for, from anvc_goals." },
       },

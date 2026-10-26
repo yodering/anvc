@@ -15,7 +15,7 @@ import type { Database } from "bun:sqlite";
 import { AGENT_NAMES } from "./agents";
 import { gitOrNull } from "./git";
 import { captureRows, lastDays, samePath } from "./rawlog";
-import { errorLine } from "./search";
+import { failureLine } from "./search";
 import { onlyLooks } from "./runs";
 import { editedFiles } from "./evidence";
 import type { CaptureEvent } from "./ingest";
@@ -68,7 +68,7 @@ export function handoff(root: string, current: string, opts: { db?: Database; ca
     lines.push(`  Changed: ${shown}${open ? `; ${open === edited.length ? "all" : open} still uncommitted` : ""}`);
   }
   if (failed?.command) {
-    const why = errorLine(failed.output ?? "");
+    const why = failureLine(failed.command, failed.output ?? "");
     lines.push(`  Last failure: \`${failed.command.slice(0, 100)}\`${why ? ` → ${why.slice(0, 120)}` : ""}`);
   }
   const transcript = mine.map((r) => r.transcript).filter(Boolean).at(-1);

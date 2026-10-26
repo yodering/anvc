@@ -13,6 +13,7 @@
  * needs nothing from the agent.
  */
 import { captureRows, lastDays } from "./rawlog";
+import { failureLine, networkCause } from "./search";
 import type { CaptureEvent } from "./ingest";
 
 /** Tools whose second word is the command itself: `git apply`, `npm test`. */
@@ -51,16 +52,12 @@ export function commandKey(command: string): { tool: string; key: string } | nul
   return { tool, key: [tool, ...rest.filter((w) => PATHY.test(w)).sort()].join(" ") };
 }
 
-/** The line a person would quote from a failure: its last error line, else its last line. */
-export function errorOf(output: string): string {
-  const lines = output.split("\n").map((l) => l.trim()).filter(Boolean);
-  return ([...lines].reverse().find((l) => /error|not found|failed|exception/i.test(l)) ?? lines.at(-1) ?? "").slice(0, 200);
-}
-
 export interface Repeat {
   key: string;
   command: string;
   error: string;
+  /** True when the network failed it: a refusal or a block that can pass with time. */
+  network: boolean;
   ts: string;
   /** The next command that session ran without an error, if it didn't only look. */
   after: string | null;
@@ -84,6 +81,9 @@ export function failedBefore(root: string, session: string, command: string, day
     })
     .sort((a, b) => b.ts.localeCompare(a.ts));
   for (const r of failures) {
+    // A rate limit or a block lifts, often within hours. After six, the
+    // command runs again unstopped; before, the agent hears what happened.
+    if (networkCause(r.command!, r.output ?? "") && Date.now() - Date.parse(r.ts) > NETWORK_MS) continue;
     // That session's whole log, for what it did after the failure.
     const list = captureRows(root, undefined, lastDays(days), [JSON.stringify(r.session_id)])
       .filter((l) => l.session_id === r.session_id && l.tool === "Bash" && l.command)
@@ -94,13 +94,20 @@ export function failedBefore(root: string, session: string, command: string, day
     // Tried again later in that session and it worked: not a dead end.
     if (later.some((l) => l.ok === true && commandKey(l.command!)?.key === key)) continue;
     const next = later.find((l) => l.ok === true && commandKey(l.command!) !== null);
-    return { key, command: r.command!.split("\n")[0]!.slice(0, 160), error: errorOf(r.output ?? ""), ts: r.ts, after: next ? next.command!.split("\n")[0]!.slice(0, 160) : null };
+    return { key, command: r.command!.split("\n")[0]!.slice(0, 160), error: failureLine(r.command!, r.output ?? "").slice(0, 200),
+      network: networkCause(r.command!, r.output ?? "") !== null, ts: r.ts, after: next ? next.command!.split("\n")[0]!.slice(0, 160) : null };
   }
   return null;
 }
 
+/** How long a network failure is worth mentioning before the same command. */
+const NETWORK_MS = 6 * 3_600_000;
+
 /** What the agent is told when the command is stopped. */
 export function repeatReason(r: Repeat): string {
+  if (r.network) {
+    return `anvc: \`${r.command}\` failed in an earlier session here at ${r.ts.slice(0, 16).replace("T", " ")} UTC, ${r.error.replace(/^network: /, "by the network: ")}. That can pass with time. ANVC stopped it this once; run it again if you still need it, or get the same data from another source.`;
+  }
   return `anvc: \`${r.command}\` failed in an earlier session here on ${r.ts.slice(0, 10)}${r.error ? `, with "${r.error}"` : ""}. That session did not get it to work.`
     + (r.after ? ` After it, that session ran \`${r.after}\` without an error.` : "")
     + " ANVC stopped it this once. If something changed since then, run it again."

@@ -10,10 +10,10 @@
  * baseline is honest before anything vector-shaped is added.
  */
 import { Database } from "bun:sqlite";
-import { isAbsolute } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { readRecords, tierOf, type CheckpointRecord, type Tier } from "./record";
 import { gitOrNull } from "./git";
-import { below } from "./rawlog";
+import { below, captureFiles, lastDays, readJson, readJsonl, stateRoot, writeJson } from "./rawlog";
 
 export interface Hit {
   id: string;
@@ -255,14 +255,21 @@ export function buildIndex(db: Database, repo: string, keep?: Map<string, Checkp
     // Results, rule sets (protocol/rules.ts), tool notes (protocol/tools.ts)
     // and status items (protocol/status.ts) aren't attempts, so they go in
     // the result column, and every attempt query and the work log leave them out.
-    const side = r.result ?? r.rule ?? r.tool_note ?? r.status_item;
+    // So does a map written on its own and an agent's verdict on a record:
+    // briefed as attempts, a map read "Map: analysis scripts — From the
+    // sessions." on prompt after prompt. A map written with files is the work
+    // it came with, as status already counts it.
+    const wroteFiles = Boolean(r.delta?.files?.length) || (r.actions ?? []).some((a) => a.kind === "write");
+    const verdict = /^Judged record \S+ as /.test(r.intent.goal ?? "");
+    const kept = r.result ?? r.rule ?? r.tool_note ?? r.status_item;
+    const side = kept ? kept.of ?? r.id : (r.map && !wroteFiles) || verdict ? r.id : null;
     insert.run(r.id, ref, r.ts, r.session.agent, r.session.model ?? null, r.session.run_id,
       r.outcome.status, r.anchor.kind, r.anchor.oid, r.parent ?? null,
       r.serves ?? null, r.supersedes ?? null, r.outcome.scope ?? null, r.outcome.recheck ?? null,
       r.detail && Object.keys(r.detail).length ? 1 : 0, sharedIds.has(r.id) ? "shared" : tierOf(ref), text,
       authored ? "authored" : "captured", errors,
       r.outcome.tests?.passed ?? null, r.outcome.tests?.failed ?? null, r.retires?.id ?? null, r.intent.why ?? null,
-      side ? side.of ?? r.id : null);
+      side);
     // Only a decision made here changes what's shown here. A fetched
     // retirement is someone else's, so it waits for this person like any
     // proposal, and a fetched restore or decline is left out.
@@ -483,7 +490,10 @@ export const abandonedTouching = (db: Database, path: string, limit = 10): Hit[]
  * rediscover, so it is the one thing worth handing over unasked.
  */
 export const deadEnds = (db: Database, limit = 20): Hit[] =>
-  hits(db, `SELECT * FROM records WHERE status = 'abandoned' ORDER BY ts DESC LIMIT ?`, limit);
+  // One saved from the raw log with no goal and no error says nothing an
+  // agent could avoid; listed, it read as "said:" and a list of files.
+  hits(db, `SELECT * FROM records WHERE status = 'abandoned' AND (TRIM(intent) != '' OR TRIM(COALESCE(errors, '')) != '')
+            ORDER BY ts DESC LIMIT ?`, limit);
 
 /**
  * Dead ends nobody has resolved yet.
@@ -521,6 +531,86 @@ const searchTerms = (text: string): string[] =>
   [...new Set((text.toLowerCase().match(/[a-z][a-z0-9_-]{3,}/g) ?? []).filter((w) => !STOPWORDS.has(w)))].slice(0, 12);
 
 /**
+ * What the person asked, without what they pasted or what a tool inserted.
+ *
+ * A pasted page of the paper matches every record about the paper, and a
+ * pasted form matches the words on the form. Neither is what the person is
+ * asking about, so neither picks records.
+ */
+export const ownWords = (prompt: string): string =>
+  prompt.replace(/<(pasted_content|agent-message|system-reminder|task-notification|local-command-\w+)\b[^>]*>[\s\S]*?(?:<\/\1\b[^>]*>|$)/g, " ");
+
+/** A line that reads as a failure: an exception name, or the words a tool prints when it fails. */
+const ERROR_SHAPED = /[A-Za-z]+(?:Error|Exception)\b|\b(?:error|exception|traceback|failed|fatal|panic)\b/i;
+
+/** Words that say nothing about which piece of work a title names. */
+const TITLE_STOP = new Set([...STOPWORDS, ..."the and for are not but can now was its our all any one two use into try test whether add let run get set new way why how every each still".split(" ")]);
+
+/**
+ * The forms a word can meet another in: "cached" and "caching" meet "cache",
+ * "indexes" meets "index". A word with no ending is only itself, so "prob",
+ * written for probably, doesn't meet "probe".
+ */
+export const forms = (w: string): string[] => {
+  const base = w.replace(/(?:ing|ed|es|s)$/, "");
+  return base === w || base.length < 3 ? [w] : [w, base, `${base}e`];
+};
+
+const WORD = /[a-z][a-z0-9_]{2,}/g;
+
+/** The words of a title or a prompt that could name a piece of work. */
+export const contentWords = (text: string, common: (w: string) => boolean = () => false): string[] =>
+  [...new Set((text.toLowerCase().match(WORD) ?? []).filter((w) => !TITLE_STOP.has(w) && !common(w)))];
+
+/**
+ * Words this person uses in more than one prompt in twelve, across every
+ * repository. They can't tell one piece of work from another: in one person's
+ * 2,258 prompts "without" was in 10% and "contrastive" in 0.6%, and "prob",
+ * written for probably, would otherwise match "probe".
+ *
+ * Counted from the raw log once a day, and only the common words are kept.
+ * Under 300 prompts there is too little to tell, so nothing counts as common.
+ */
+export function commonWords(now = Date.now()): (w: string) => boolean {
+  const file = join(stateRoot(), "words.json");
+  let table = readJson<{ built: number; prompts: number; common: string[] } | null>(file, null);
+  if (!table || now - table.built > 86_400_000) {
+    const seen = new Map<string, number>();
+    let prompts = 0;
+    // Sixty days of prompts say how this person writes; a year of them would
+    // only make the one prompt that rebuilds the table slower.
+    for (const f of captureFiles(null, undefined, lastDays(60, now))) {
+      for (const row of readJsonl<{ event?: string; prompt?: string | null }>(f, ["UserPromptSubmit"])) {
+        if (row.event !== "UserPromptSubmit" || typeof row.prompt !== "string") continue;
+        prompts++;
+        for (const w of new Set(ownWords(row.prompt).toLowerCase().match(WORD) ?? [])) seen.set(w, (seen.get(w) ?? 0) + 1);
+      }
+    }
+    table = { built: now, prompts, common: prompts < 300 ? [] : [...seen].filter(([, n]) => n > prompts / 12).map(([w]) => w) };
+    try { writeJson(file, table); } catch { /* a read-only state folder: count again next time */ }
+  }
+  const common = new Set(table.common);
+  return (w) => common.has(w);
+}
+
+/**
+ * Whether a prompt names a record: three of its title's words that are a third
+ * of the title, or two that are half of it or both rare among its titles.
+ *
+ * Any shared word used to bring up related work, and almost all of it was
+ * unrelated: in a paper's repository, for 234 of 302 prompts, on words like
+ * "better", "paper" and "text". A record's title is the one line its agent
+ * wrote to name the work, so a prompt that uses most of it is asking about
+ * that work. Replayed on the same prompts, 39 of 302 brought anything up, and
+ * 20 prompts written to name a record each found it, where 19 had before.
+ */
+const namesTitle = (said: Set<string>, title: string, rare: (w: string) => boolean, common: (w: string) => boolean): boolean => {
+  const words = contentWords(title, common);
+  const shared = words.filter((w) => forms(w).some((f) => said.has(f)));
+  return (shared.length >= 3 && shared.length * 3 >= words.length) || (shared.length === 2 && (shared.length * 2 >= words.length || shared.every(rare)));
+};
+
+/**
  * Attempts related to what the user just asked for, ranked, with the weak
  * matches cut off.
  *
@@ -547,8 +637,9 @@ const searchTerms = (text: string): string[] =>
  * anywhere: an agent titles its own work, and a record never carries the
  * sentence that provoked it.
  */
-export const relatedTo = (db: Database, prompt: string, limit = 3): Hit[] => {
-  const terms = searchTerms(prompt);
+export const relatedTo = (db: Database, prompt: string, limit = 3, common = commonWords()): Hit[] => {
+  const asked = ownWords(prompt);
+  const terms = searchTerms(asked);
   // A prompt with nothing substantive in it ("ok go for it") asks nothing, so
   // it gets nothing. This is the common case and it costs one regex.
   if (!terms.length) return [];
@@ -556,19 +647,33 @@ export const relatedTo = (db: Database, prompt: string, limit = 3): Hit[] => {
   // A record with no goal has nothing to say: it can be matched on its error
   // text but renders as a bare dash. Most scraped records are in this state,
   // since prompts are no longer stored, so without this the reply is padded
-  // with rows that carry no information.
+  // with rows that carry no information. An older version of a record says
+  // what its newer version says, so only the newest can be matched.
   const ranked = db.query(
-    `SELECT s.id AS id, bm25(search) AS rank FROM search s
+    `SELECT s.id AS id, r.intent AS intent, r.errors AS errors FROM search s
      JOIN records r ON r.id = s.id
      WHERE search MATCH ? AND TRIM(r.intent) != '' AND r.retired IS NULL AND r.retires IS NULL AND r.result IS NULL
-     ORDER BY rank LIMIT ?`)
-    .all(headline(match), limit) as Array<{ id: string; rank: number }>;
+       AND NOT EXISTS (SELECT 1 FROM records n WHERE n.supersedes = r.id)
+     ORDER BY bm25(search) LIMIT 20`)
+    .all(headline(match)) as Array<{ id: string; intent: string; errors: string | null }>;
   if (!ranked.length) return [];
-  // Keep what is in the same league as the best hit. A record matching one
-  // incidental word ranks an order of magnitude weaker than one matching the
-  // subject, and that gap holds whatever the corpus size — unlike the score.
-  const best = ranked[0]!.rank;
-  const keep = ranked.filter((r) => r.rank <= best * 0.4).map((r) => r.id);
+  const titles = db.query(`SELECT intent FROM records WHERE intent_source = 'authored' AND result IS NULL AND TRIM(intent) != ''`)
+    .all() as Array<{ intent: string }>;
+  const df = new Map<string, number>();
+  for (const t of titles) for (const w of contentWords(t.intent, common)) df.set(w, (df.get(w) ?? 0) + 1);
+  // With a handful of titles every word is rare, so rarity says nothing until there are twenty.
+  const rare = (w: string) => titles.length >= 20 && (df.get(w) ?? 0) <= titles.length * 0.05;
+  const said = new Set(contentWords(asked, common).flatMap(forms));
+  // A pasted error names a record by what broke rather than by its title:
+  // most of the words of the error it recorded.
+  const pastedError = ERROR_SHAPED.test(asked);
+  const sameError = (errors: string | null) => {
+    const words = contentWords((errors ?? "").slice(0, 300));
+    const shared = words.filter((w) => forms(w).some((f) => said.has(f))).length;
+    return shared >= 3 && shared >= words.length * 0.6;
+  };
+  const keep = ranked.filter((r) => namesTitle(said, r.intent, rare, common) || (pastedError && sameError(r.errors)))
+    .slice(0, limit).map((r) => r.id);
   if (!keep.length) return [];
   return hits(db, `SELECT * FROM records WHERE id IN (${keep.map(() => "?").join(",")})
                    ORDER BY ts DESC`, ...keep);

@@ -2,7 +2,7 @@
  * Records as dated Markdown pages, readable without ANVC.
  */
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { exportDays } from "../protocol/export";
 import { appendRecord } from "../protocol/record";
@@ -34,4 +34,18 @@ test("each day's records become one page, and private ones stay out unless asked
   const out = tmp("anvc-export-");
   expect(cli(repo, "export", "--out", out).out).toContain("Wrote 2 pages");
   expect(readFileSync(join(out, "2026-10-09.md"), "utf8")).toContain("✓ Kept: Rewrite the abstract");
+});
+
+test("a day page someone else wrote in the folder is left alone", () => {
+  const repo = gitRepo();
+  appendRecord(repo, rec({ ts: "2026-10-07T12:00:00.000Z", intent: { goal: "Rewrite the abstract" } }));
+  appendRecord(repo, rec({ ts: "2026-10-09T12:00:00.000Z", intent: { goal: "Trim the limitations" } }));
+  const out = tmp("anvc-export-");
+  writeFileSync(join(out, "2026-10-07.md"), "# My notes for the day\n");
+  const run = cli(repo, "export", "--out", out);
+  expect(readFileSync(join(out, "2026-10-07.md"), "utf8")).toBe("# My notes for the day\n");
+  expect(run.out).toContain("Wrote 1 page");
+  expect(run.out).toContain("Left 2026-10-07.md alone");
+  // Its own page is written over on the next export.
+  expect(cli(repo, "export", "--out", out).out).toContain("2026-10-09.md");
 });

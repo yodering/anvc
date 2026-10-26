@@ -96,3 +96,25 @@ test("with failed commands switched off, nothing is stopped", () => {
   const out = runHook("inject", "PreToolUse", { hook_event_name: "PreToolUse", session_id: "now", cwd: repo, tool_name: "Bash", tool_input: { command: "pytest -q" } }, env);
   expect(out).toBeNull();
 });
+
+test("a fetch the network refused is stopped with its cause for six hours, then runs again", () => {
+  const { repo, capture, env } = setup();
+  const fetch = 'curl -s "https://dblp.org/search/publ/api?q=x&format=json" | python3 -c "import json,sys; json.load(sys.stdin)"';
+  const refused = "Traceback (most recent call last):\njson.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)";
+  const before = (command: string, session: string) => runHook("inject", "PreToolUse", {
+    hook_event_name: "PreToolUse", session_id: session, cwd: repo, tool_name: "Bash", tool_input: { command },
+  }, env)?.hookSpecificOutput;
+
+  writeCapture(repo, [{ session_id: "earlier", tool: "Bash", command: fetch, ok: false, output: refused, ts: new Date(Date.now() - 3_600_000).toISOString() }], capture);
+  const stopped = before(fetch, "now");
+  expect(stopped?.permissionDecision).toBe("deny");
+  expect(stopped?.permissionDecisionReason).toContain("by the network: empty or non-JSON reply, likely refused from dblp.org");
+  expect(stopped?.permissionDecisionReason).toContain("That can pass with time");
+  expect(stopped?.permissionDecisionReason).not.toContain("Traceback");
+
+  const { repo: later, capture: laterCapture, env: laterEnv } = setup();
+  writeCapture(later, [{ session_id: "earlier", tool: "Bash", command: fetch, ok: false, output: refused, ts: new Date(Date.now() - 7 * 3_600_000).toISOString() }], laterCapture);
+  expect(runHook("inject", "PreToolUse", {
+    hook_event_name: "PreToolUse", session_id: "now", cwd: later, tool_name: "Bash", tool_input: { command: fetch },
+  }, laterEnv)?.hookSpecificOutput).toBeUndefined();
+});

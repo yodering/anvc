@@ -46,7 +46,8 @@ test("a session that recorded nothing is saved once, privately, with what failed
   expect(record.intent.goal).toBeUndefined();
   // Uncommitted right after the session is work in progress, not abandoned.
   expect(record.outcome.status).toBe("kept");
-  expect(record.outcome.errors).toEqual(["failed: bun test"]);
+  // With what it printed, so the reason survives and not only the command.
+  expect(record.outcome.errors).toEqual(["failed: bun test → 1 fail"]);
 });
 
 test("turns the agent recorded are left alone", async () => {

@@ -2,11 +2,11 @@
 // @bun
 
 // protocol/mcp.ts
-import { isAbsolute as isAbsolute5, join as join17, resolve as resolve8 } from "path";
+import { isAbsolute as isAbsolute5, join as join18, resolve as resolve8 } from "path";
 
 // protocol/query.ts
 import { Database } from "bun:sqlite";
-import { isAbsolute as isAbsolute2 } from "path";
+import { isAbsolute as isAbsolute2, join as join6 } from "path";
 
 // protocol/localonly.ts
 import { existsSync as existsSync4, mkdirSync as mkdirSync4, rmSync as rmSync2, writeFileSync as writeFileSync4 } from "fs";
@@ -303,7 +303,7 @@ function collapse(text) {
 // package.json
 var package_default = {
   name: "anvc",
-  version: "0.4.12",
+  version: "0.4.13",
   private: true,
   type: "module",
   scripts: {
@@ -1783,8 +1783,11 @@ function buildIndex(db, repo, keep) {
     const text = r.intent.goal ?? "";
     const detail = [r.intent.why, r.intent.prompt].filter(Boolean).join(`
 `);
-    const side = r.result ?? r.rule ?? r.tool_note ?? r.status_item;
-    insert.run(r.id, ref, r.ts, r.session.agent, r.session.model ?? null, r.session.run_id, r.outcome.status, r.anchor.kind, r.anchor.oid, r.parent ?? null, r.serves ?? null, r.supersedes ?? null, r.outcome.scope ?? null, r.outcome.recheck ?? null, r.detail && Object.keys(r.detail).length ? 1 : 0, sharedIds.has(r.id) ? "shared" : tierOf(ref), text, authored ? "authored" : "captured", errors, r.outcome.tests?.passed ?? null, r.outcome.tests?.failed ?? null, r.retires?.id ?? null, r.intent.why ?? null, side ? side.of ?? r.id : null);
+    const wroteFiles = Boolean(r.delta?.files?.length) || (r.actions ?? []).some((a) => a.kind === "write");
+    const verdict = /^Judged record \S+ as /.test(r.intent.goal ?? "");
+    const kept = r.result ?? r.rule ?? r.tool_note ?? r.status_item;
+    const side = kept ? kept.of ?? r.id : r.map && !wroteFiles || verdict ? r.id : null;
+    insert.run(r.id, ref, r.ts, r.session.agent, r.session.model ?? null, r.session.run_id, r.outcome.status, r.anchor.kind, r.anchor.oid, r.parent ?? null, r.serves ?? null, r.supersedes ?? null, r.outcome.scope ?? null, r.outcome.recheck ?? null, r.detail && Object.keys(r.detail).length ? 1 : 0, sharedIds.has(r.id) ? "shared" : tierOf(ref), text, authored ? "authored" : "captured", errors, r.outcome.tests?.passed ?? null, r.outcome.tests?.failed ?? null, r.retires?.id ?? null, r.intent.why ?? null, side);
     const fetched = r.retires && remoteOf(ref);
     const state = fetched ? r.retires.state === "retired" || r.retires.state === "proposed" ? "proposed" : null : r.retires?.state;
     if (r.retires && state) {
@@ -1922,25 +1925,77 @@ var redToGreen = (db, limit = 10) => hits(db, `SELECT * FROM records WHERE statu
             AND tests_passed > 0 ORDER BY ts DESC LIMIT ?`, limit);
 var abandonedTouching = (db, path, limit = 10) => hits(db, `SELECT r.* FROM records r JOIN files f ON f.id = r.id
             WHERE f.path = ? AND r.status = 'abandoned' GROUP BY r.id ORDER BY r.ts DESC LIMIT ?`, path, limit);
-var deadEnds = (db, limit = 20) => hits(db, `SELECT * FROM records WHERE status = 'abandoned' ORDER BY ts DESC LIMIT ?`, limit);
+var deadEnds = (db, limit = 20) => hits(db, `SELECT * FROM records WHERE status = 'abandoned' AND (TRIM(intent) != '' OR TRIM(COALESCE(errors, '')) != '')
+            ORDER BY ts DESC LIMIT ?`, limit);
 var openDeadEnds = (db, limit = 20) => hits(db, `SELECT * FROM records r WHERE r.status = 'abandoned' AND r.retired IS NULL
             AND NOT EXISTS (SELECT 1 FROM records c WHERE c.parent = r.id AND c.status = 'kept')
             ORDER BY r.ts DESC LIMIT ?`, limit);
 var STOPWORDS = new Set("about after also because been before could would should there their them this that with from have what when which will your please make check just like into over more some only need want know does done give take look find fix".split(" "));
 var searchTerms = (text) => [...new Set((text.toLowerCase().match(/[a-z][a-z0-9_-]{3,}/g) ?? []).filter((w) => !STOPWORDS.has(w)))].slice(0, 12);
-var relatedTo = (db, prompt, limit = 3) => {
-  const terms = searchTerms(prompt);
+var ownWords = (prompt) => prompt.replace(/<(pasted_content|agent-message|system-reminder|task-notification|local-command-\w+)\b[^>]*>[\s\S]*?(?:<\/\1\b[^>]*>|$)/g, " ");
+var ERROR_SHAPED = /[A-Za-z]+(?:Error|Exception)\b|\b(?:error|exception|traceback|failed|fatal|panic)\b/i;
+var TITLE_STOP = new Set([...STOPWORDS, ..."the and for are not but can now was its our all any one two use into try test whether add let run get set new way why how every each still".split(" ")]);
+var forms = (w) => {
+  const base = w.replace(/(?:ing|ed|es|s)$/, "");
+  return base === w || base.length < 3 ? [w] : [w, base, `${base}e`];
+};
+var WORD = /[a-z][a-z0-9_]{2,}/g;
+var contentWords = (text, common = () => false) => [...new Set((text.toLowerCase().match(WORD) ?? []).filter((w) => !TITLE_STOP.has(w) && !common(w)))];
+function commonWords(now = Date.now()) {
+  const file = join6(stateRoot(), "words.json");
+  let table = readJson(file, null);
+  if (!table || now - table.built > 86400000) {
+    const seen = new Map;
+    let prompts = 0;
+    for (const f of captureFiles(null, undefined, lastDays(60, now))) {
+      for (const row of readJsonl(f, ["UserPromptSubmit"])) {
+        if (row.event !== "UserPromptSubmit" || typeof row.prompt !== "string")
+          continue;
+        prompts++;
+        for (const w of new Set(ownWords(row.prompt).toLowerCase().match(WORD) ?? []))
+          seen.set(w, (seen.get(w) ?? 0) + 1);
+      }
+    }
+    table = { built: now, prompts, common: prompts < 300 ? [] : [...seen].filter(([, n]) => n > prompts / 12).map(([w]) => w) };
+    try {
+      writeJson(file, table);
+    } catch {}
+  }
+  const common = new Set(table.common);
+  return (w) => common.has(w);
+}
+var namesTitle = (said, title, rare, common) => {
+  const words = contentWords(title, common);
+  const shared = words.filter((w) => forms(w).some((f) => said.has(f)));
+  return shared.length >= 3 && shared.length * 3 >= words.length || shared.length === 2 && (shared.length * 2 >= words.length || shared.every(rare));
+};
+var relatedTo = (db, prompt, limit = 3, common = commonWords()) => {
+  const asked = ownWords(prompt);
+  const terms = searchTerms(asked);
   if (!terms.length)
     return [];
   const match = terms.map((t) => `"${t}"`).join(" OR ");
-  const ranked = db.query(`SELECT s.id AS id, bm25(search) AS rank FROM search s
+  const ranked = db.query(`SELECT s.id AS id, r.intent AS intent, r.errors AS errors FROM search s
      JOIN records r ON r.id = s.id
      WHERE search MATCH ? AND TRIM(r.intent) != '' AND r.retired IS NULL AND r.retires IS NULL AND r.result IS NULL
-     ORDER BY rank LIMIT ?`).all(headline(match), limit);
+       AND NOT EXISTS (SELECT 1 FROM records n WHERE n.supersedes = r.id)
+     ORDER BY bm25(search) LIMIT 20`).all(headline(match));
   if (!ranked.length)
     return [];
-  const best = ranked[0].rank;
-  const keep = ranked.filter((r) => r.rank <= best * 0.4).map((r) => r.id);
+  const titles = db.query(`SELECT intent FROM records WHERE intent_source = 'authored' AND result IS NULL AND TRIM(intent) != ''`).all();
+  const df = new Map;
+  for (const t of titles)
+    for (const w of contentWords(t.intent, common))
+      df.set(w, (df.get(w) ?? 0) + 1);
+  const rare = (w) => titles.length >= 20 && (df.get(w) ?? 0) <= titles.length * 0.05;
+  const said = new Set(contentWords(asked, common).flatMap(forms));
+  const pastedError = ERROR_SHAPED.test(asked);
+  const sameError = (errors) => {
+    const words = contentWords((errors ?? "").slice(0, 300));
+    const shared = words.filter((w) => forms(w).some((f) => said.has(f))).length;
+    return shared >= 3 && shared >= words.length * 0.6;
+  };
+  const keep = ranked.filter((r) => namesTitle(said, r.intent, rare, common) || pastedError && sameError(r.errors)).slice(0, limit).map((r) => r.id);
   if (!keep.length)
     return [];
   return hits(db, `SELECT * FROM records WHERE id IN (${keep.map(() => "?").join(",")})
@@ -2181,7 +2236,7 @@ function partMaps(db, repo) {
 
 // protocol/ingest.ts
 import { existsSync as existsSync5, readFileSync as readFileSync4 } from "fs";
-import { isAbsolute as isAbsolute3, join as join6 } from "path";
+import { isAbsolute as isAbsolute3, join as join7 } from "path";
 
 // protocol/shell-paths.ts
 function literal(token) {
@@ -2250,6 +2305,145 @@ function shellPaths(command) {
   return [...found].map(([path, kind]) => ({ path, kind }));
 }
 
+// protocol/search.ts
+function signature(text) {
+  return text.toLowerCase().replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, " ").replace(/\b0x[0-9a-f]+\b/g, " ").replace(/\b[0-9a-f]{12,}\b/g, " ").replace(/(?:\/tmp|\/var\/folders|\/private\/var)\/\S+/g, " ").replace(/:\d+(?::\d+)?\b/g, " ").replace(/\b\d+(?:\.\d+)*(?:ms|s|m|h|kb|mb|gb|b)?\b/g, " ").replace(/\s+/g, " ").trim();
+}
+function terms(query) {
+  return [...new Set(signature(query).split(" ").map((t) => t.replace(/^[^\w/.-]+|[^\w/.-]+$/g, "")).filter((t) => t.length > 1))];
+}
+var DATE = /\b\d{4}-\d{2}(?:-\d{2})?\b/g;
+function datesIn(query) {
+  return { rest: query.replace(DATE, " "), dates: query.match(DATE) ?? [] };
+}
+function localDay(ts) {
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+function onDates(ts, dates) {
+  return !dates.length || dates.some((date) => localDay(ts).startsWith(date));
+}
+function searchRecords(db, query, limit = 10) {
+  const { rest, dates } = datesIn(query);
+  const words = terms(rest);
+  const match = ftsQuery(words.join(" "));
+  if (!match && !dates.length)
+    return [];
+  const rows = match ? db.prepare(`SELECT s.id AS id, s.prompt AS prompt, s.errors AS errors, s.detail AS detail, s.files AS files,
+        bm25(search, 0, 10, 6, 2, 4) AS rank
+      FROM search s WHERE search MATCH ? ORDER BY rank LIMIT ?`).all(match, dates.length ? 2000 : limit) : db.prepare(`SELECT id, ts FROM records ORDER BY ts DESC`).all().filter((r) => onDates(r.ts, dates)).slice(0, limit);
+  if (!rows.length)
+    return [];
+  const byId = new Map(hitsById(db, rows.map((r) => r.id)).map((h) => [h.id, h]));
+  const has = (text) => {
+    const sig = signature(text ?? "");
+    return words.some((w) => sig.includes(w));
+  };
+  return rows.flatMap((r) => {
+    const hit = byId.get(r.id);
+    if (!hit)
+      return [];
+    const matched = [];
+    if (has(r.prompt))
+      matched.push("goal");
+    if (has(r.errors))
+      matched.push("error");
+    if (has(r.files))
+      matched.push("file");
+    if (has(r.detail))
+      matched.push("output");
+    return onDates(hit.ts, dates) ? [{ ...hit, matched }] : [];
+  }).slice(0, limit);
+}
+function searchRaw(root, query, limit = 10, captureDir) {
+  const { rest, dates } = datesIn(query);
+  const words = terms(rest);
+  if (!words.length && !dates.length)
+    return [];
+  const found = new Map;
+  for (const row of captureRows(root, captureDir)) {
+    if (!row.command && !row.output || !onDates(row.ts, dates))
+      continue;
+    const whole = signature(`${row.command ?? ""}
+${row.output ?? ""}`);
+    if (!words.every((w) => whole.includes(w)))
+      continue;
+    const line = (row.output ?? "").split(`
+`).find((l) => words.some((w) => signature(l).includes(w)))?.trim() ?? row.command ?? "";
+    const key = signature(`${row.command ?? ""}|${line}`);
+    const seen = found.get(key);
+    if (seen) {
+      seen.more++;
+      if (row.ts > seen.ts)
+        Object.assign(seen, { ts: row.ts, session: row.session_id, ok: row.ok });
+      continue;
+    }
+    found.set(key, {
+      ts: row.ts,
+      session: row.session_id,
+      agent: row.agent ?? "claude-code",
+      command: row.command,
+      line: line.slice(0, 240),
+      ok: row.ok,
+      more: 0
+    });
+  }
+  return [...found.values()].sort((a, b) => b.ts.localeCompare(a.ts)).slice(0, limit);
+}
+function similarErrors(db, line, limit = 3) {
+  const words = terms(line).filter((w) => w.length > 2);
+  if (words.length < 2)
+    return [];
+  const match = words.map((w) => `"${w.replace(/"/g, '""')}"`).join(" OR ");
+  const rows = db.prepare(`SELECT s.id AS id, s.errors AS errors, s.detail AS detail FROM search s
+    WHERE search MATCH ? ORDER BY bm25(search, 0, 1, 8, 4, 0) LIMIT 20`).all(`{errors detail} : (${match})`);
+  const close = rows.filter((r) => {
+    const sig = signature(`${r.errors ?? ""}
+${r.detail ?? ""}`);
+    return words.filter((w) => sig.includes(w)).length / words.length >= 0.6;
+  }).slice(0, limit);
+  if (!close.length)
+    return [];
+  const byId = new Map(hitsById(db, close.map((r) => r.id)).map((h) => [h.id, h]));
+  return close.flatMap((r) => {
+    const hit = byId.get(r.id);
+    return hit ? [{ ...hit, matched: ["error"] }] : [];
+  });
+}
+function errorLine(output) {
+  const lines = output.split(`
+`).map((l) => l.trim()).filter(Boolean);
+  const exception = lines.findLast((l) => EXCEPTION.test(l));
+  if (exception)
+    return exception.slice(0, 300);
+  const shaped = /(?:error|exception)\b|\b(failed|fail:|expected|received|cannot|could not|not found|no such|denied|refused|timed? ?out|traceback|panic|fatal|undefined is not|assert)/i;
+  const noise = /^(ran \d+ tests?|\d+ (pass|fail)|\d+ expect\(\) calls|exit code \d+$)/i;
+  const errors = lines.filter((l) => shaped.test(l) && !noise.test(l)).slice(-3);
+  return (errors.length ? errors.join(" ") : lines.at(-1) ?? "").slice(0, 300);
+}
+var EXCEPTION = /^(?:[\w.]+\.)?[A-Z]\w*(?:Error|Exception)(?::\s|$)/;
+var FETCHES = /https?:\/\/|\b(?:curl|wget|httpie|requests|urllib|aiohttp|fetch|axios|ssh|scp|rsync)\b|\bgit\s+(?:clone|fetch|pull|push|ls-remote)\b|\b(?:pip3?|uv|npm|pnpm|yarn|bun)\s+(?:install|add)\b|\bgh\s+api\b/i;
+var CAUSES = [
+  [/HTTP\/[\d.]+\s+429|HTTP Error 429|\b429 Too Many Requests|Too Many Requests|status(?:\s*code)?\s*[:=]?\s*429\b|rate.?limit/i, "rate limited (HTTP 429)"],
+  [/HTTP\/[\d.]+\s+403|HTTP Error 403|\b403 Forbidden|status(?:\s*code)?\s*[:=]?\s*403\b|captcha|cf-chl|Just a moment\.\.\.|Attention Required!/i, "blocked (HTTP 403 or a bot check)"],
+  [/HTTP\/[\d.]+\s+50[234]|HTTP Error 50[234]|\b50[234] (?:Bad Gateway|Service Unavailable|Gateway Time-?out)|status(?:\s*code)?\s*[:=]?\s*50[234]\b/i, "server unavailable (HTTP 5xx)"],
+  [/Could not resolve host|ENOTFOUND|EAI_AGAIN|Name or service not known|Temporary failure in name resolution/i, "host not found"],
+  [/Connection reset|ECONNRESET|ConnectionResetError|Recv failure|Empty reply from server|RemoteDisconnected/i, "connection reset"],
+  [/Connection refused|ECONNREFUSED|Failed to connect|ConnectionRefusedError/i, "connection refused"],
+  [/\btimed out\b|ETIMEDOUT|ReadTimeout|ConnectTimeout|socket\.timeout/i, "timed out"],
+  [/Expecting value: line 1 column 1 \(char 0\)|Unexpected end of JSON input|Unexpected token '?<'?|is not valid JSON/i, "empty or non-JSON reply, likely refused"]
+];
+function networkCause(command, output) {
+  if (!FETCHES.test(command))
+    return null;
+  const cause = CAUSES.find(([pattern]) => pattern.test(output))?.[1];
+  if (!cause)
+    return null;
+  const host = /https?:\/\/([^/\s"'?#]+)/.exec(command)?.[1];
+  return `network: ${cause}${host ? ` from ${host}` : ""}`;
+}
+var failureLine = (command, output) => networkCause(command, output) ?? errorLine(output);
+
 // protocol/ingest.ts
 var DELEGATE_TOOLS = new Set(["Task", "Agent"]);
 function readCapture(path) {
@@ -2308,7 +2502,8 @@ function toRecords(events, repo, checkpoints = new Map, opts = {}) {
       } else if (event.tool === "Bash" && event.command) {
         actions.push({ kind: "shell", command: event.command.slice(0, 512), ts: event.ts });
         if (event.ok === false) {
-          failures.push(`failed: ${event.command.slice(0, 200)}`);
+          const why = failureLine(event.command, event.output ?? "");
+          failures.push(`failed: ${event.command.slice(0, 200)}${why ? ` \u2192 ${why.slice(0, 200)}` : ""}`);
           if (event.output)
             outputs.push(`$ ${event.command.slice(0, 200)}
 ${event.output}`);
@@ -2317,7 +2512,7 @@ ${event.output}`);
         for (const { path, kind } of shellPaths(event.command)) {
           if (moved && !isAbsolute3(path))
             continue;
-          const absolute = isAbsolute3(path) ? path : join6(event.cwd, path);
+          const absolute = isAbsolute3(path) ? path : join7(event.cwd, path);
           actions.push({ kind, path: absolute, ts: event.ts });
           if (kind === "write") {
             written.add(absolute);
@@ -2411,8 +2606,8 @@ function ingest(repo, events, opts = {}) {
 // protocol/activity.ts
 import { appendFileSync, mkdirSync as mkdirSync5 } from "fs";
 import { homedir as homedir5 } from "os";
-import { basename as basename2, dirname as dirname5, join as join7 } from "path";
-var dir = () => process.env.ANVC_ACTIVITY_DIR ?? join7(homedir5(), ".anvc", "activity");
+import { basename as basename2, dirname as dirname5, join as join8 } from "path";
+var dir = () => process.env.ANVC_ACTIVITY_DIR ?? join8(homedir5(), ".anvc", "activity");
 function repoRoot(cwd) {
   const common = gitOrNull(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
   if (common?.endsWith("/.git"))
@@ -2423,7 +2618,7 @@ function appendDaily(dir, row) {
   try {
     mkdirSync5(dir, { recursive: true, mode: 448 });
     const day = new Date().toISOString().slice(0, 10);
-    appendFileSync(join7(dir, `${day}.jsonl`), `${JSON.stringify({ ts: new Date().toISOString(), ...row })}
+    appendFileSync(join8(dir, `${day}.jsonl`), `${JSON.stringify({ ts: new Date().toISOString(), ...row })}
 `, { mode: 384 });
   } catch {}
 }
@@ -2540,11 +2735,11 @@ function allActivity(repo) {
 // protocol/agents.ts
 import { closeSync as closeSync2, mkdirSync as mkdirSync6, openSync as openSync2, readFileSync as readFileSync5, readSync as readSync2, statSync as statSync2, writeFileSync as writeFileSync5 } from "fs";
 import { homedir as homedir6 } from "os";
-import { join as join9 } from "path";
+import { join as join10 } from "path";
 
 // protocol/folders.ts
-import { join as join8 } from "path";
-var file2 = () => join8(stateHome(), "folders.json");
+import { join as join9 } from "path";
+var file2 = () => join9(stateHome(), "folders.json");
 var read = () => readJson(file2(), {});
 var write = (store) => writeJson(file2(), store);
 function folderOn(given) {
@@ -2635,7 +2830,7 @@ function toolCall(name, input) {
       return { tool, paths: path ? [path] : [], command: null, bytes };
   }
 }
-var sessionsFile = () => join9(process.env.ANVC_STATE_DIR ?? join9(homedir6(), ".anvc"), "sessions.json");
+var sessionsFile = () => join10(process.env.ANVC_STATE_DIR ?? join10(homedir6(), ".anvc"), "sessions.json");
 function readSessions() {
   try {
     return JSON.parse(readFileSync5(sessionsFile(), "utf8"));
@@ -2651,7 +2846,7 @@ function noteSession(agent, repo, session) {
       return;
     all[key] = { session, ts: new Date().toISOString() };
     const file = sessionsFile();
-    mkdirSync6(join9(file, ".."), { recursive: true });
+    mkdirSync6(join10(file, ".."), { recursive: true });
     writeFileSync5(file, JSON.stringify(all));
   } catch {}
 }
@@ -2666,7 +2861,7 @@ function shadowedByProject() {
     return false;
   for (const name of ["settings.json", "settings.local.json"]) {
     try {
-      if (readFileSync5(join9(dir, ".claude", name), "utf8").includes("emitters/claude-code/"))
+      if (readFileSync5(join10(dir, ".claude", name), "utf8").includes("emitters/claude-code/"))
         return true;
     } catch {}
   }
@@ -2808,124 +3003,10 @@ function codexExit(transcript, command) {
   return null;
 }
 
-// protocol/search.ts
-function signature(text) {
-  return text.toLowerCase().replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, " ").replace(/\b0x[0-9a-f]+\b/g, " ").replace(/\b[0-9a-f]{12,}\b/g, " ").replace(/(?:\/tmp|\/var\/folders|\/private\/var)\/\S+/g, " ").replace(/:\d+(?::\d+)?\b/g, " ").replace(/\b\d+(?:\.\d+)*(?:ms|s|m|h|kb|mb|gb|b)?\b/g, " ").replace(/\s+/g, " ").trim();
-}
-function terms(query) {
-  return [...new Set(signature(query).split(" ").map((t) => t.replace(/^[^\w/.-]+|[^\w/.-]+$/g, "")).filter((t) => t.length > 1))];
-}
-var DATE = /\b\d{4}-\d{2}(?:-\d{2})?\b/g;
-function datesIn(query) {
-  return { rest: query.replace(DATE, " "), dates: query.match(DATE) ?? [] };
-}
-function localDay(ts) {
-  const d = new Date(ts);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-}
-function onDates(ts, dates) {
-  return !dates.length || dates.some((date) => localDay(ts).startsWith(date));
-}
-function searchRecords(db, query, limit = 10) {
-  const { rest, dates } = datesIn(query);
-  const words = terms(rest);
-  const match = ftsQuery(words.join(" "));
-  if (!match && !dates.length)
-    return [];
-  const rows = match ? db.prepare(`SELECT s.id AS id, s.prompt AS prompt, s.errors AS errors, s.detail AS detail, s.files AS files,
-        bm25(search, 0, 10, 6, 2, 4) AS rank
-      FROM search s WHERE search MATCH ? ORDER BY rank LIMIT ?`).all(match, dates.length ? 2000 : limit) : db.prepare(`SELECT id, ts FROM records ORDER BY ts DESC`).all().filter((r) => onDates(r.ts, dates)).slice(0, limit);
-  if (!rows.length)
-    return [];
-  const byId = new Map(hitsById(db, rows.map((r) => r.id)).map((h) => [h.id, h]));
-  const has = (text) => {
-    const sig = signature(text ?? "");
-    return words.some((w) => sig.includes(w));
-  };
-  return rows.flatMap((r) => {
-    const hit = byId.get(r.id);
-    if (!hit)
-      return [];
-    const matched = [];
-    if (has(r.prompt))
-      matched.push("goal");
-    if (has(r.errors))
-      matched.push("error");
-    if (has(r.files))
-      matched.push("file");
-    if (has(r.detail))
-      matched.push("output");
-    return onDates(hit.ts, dates) ? [{ ...hit, matched }] : [];
-  }).slice(0, limit);
-}
-function searchRaw(root, query, limit = 10, captureDir) {
-  const { rest, dates } = datesIn(query);
-  const words = terms(rest);
-  if (!words.length && !dates.length)
-    return [];
-  const found = new Map;
-  for (const row of captureRows(root, captureDir)) {
-    if (!row.command && !row.output || !onDates(row.ts, dates))
-      continue;
-    const whole = signature(`${row.command ?? ""}
-${row.output ?? ""}`);
-    if (!words.every((w) => whole.includes(w)))
-      continue;
-    const line = (row.output ?? "").split(`
-`).find((l) => words.some((w) => signature(l).includes(w)))?.trim() ?? row.command ?? "";
-    const key = signature(`${row.command ?? ""}|${line}`);
-    const seen = found.get(key);
-    if (seen) {
-      seen.more++;
-      if (row.ts > seen.ts)
-        Object.assign(seen, { ts: row.ts, session: row.session_id, ok: row.ok });
-      continue;
-    }
-    found.set(key, {
-      ts: row.ts,
-      session: row.session_id,
-      agent: row.agent ?? "claude-code",
-      command: row.command,
-      line: line.slice(0, 240),
-      ok: row.ok,
-      more: 0
-    });
-  }
-  return [...found.values()].sort((a, b) => b.ts.localeCompare(a.ts)).slice(0, limit);
-}
-function similarErrors(db, line, limit = 3) {
-  const words = terms(line).filter((w) => w.length > 2);
-  if (words.length < 2)
-    return [];
-  const match = words.map((w) => `"${w.replace(/"/g, '""')}"`).join(" OR ");
-  const rows = db.prepare(`SELECT s.id AS id, s.errors AS errors, s.detail AS detail FROM search s
-    WHERE search MATCH ? ORDER BY bm25(search, 0, 1, 8, 4, 0) LIMIT 20`).all(`{errors detail} : (${match})`);
-  const close = rows.filter((r) => {
-    const sig = signature(`${r.errors ?? ""}
-${r.detail ?? ""}`);
-    return words.filter((w) => sig.includes(w)).length / words.length >= 0.6;
-  }).slice(0, limit);
-  if (!close.length)
-    return [];
-  const byId = new Map(hitsById(db, close.map((r) => r.id)).map((h) => [h.id, h]));
-  return close.flatMap((r) => {
-    const hit = byId.get(r.id);
-    return hit ? [{ ...hit, matched: ["error"] }] : [];
-  });
-}
-function errorLine(output) {
-  const lines = output.split(`
-`).map((l) => l.trim()).filter(Boolean);
-  const shaped = /\b(error|exception|failed|fail:|expected|received|cannot|could not|not found|no such|denied|refused|timed? ?out|traceback|panic|fatal|undefined is not|assert)/i;
-  const noise = /^(ran \d+ tests?|\d+ (pass|fail)|\d+ expect\(\) calls|exit code \d+$)/i;
-  const errors = lines.filter((l) => shaped.test(l) && !noise.test(l)).slice(-3);
-  return (errors.length ? errors.join(" ") : lines.at(-1) ?? "").slice(0, 300);
-}
-
 // protocol/recheck.ts
 import { createHash as createHash3 } from "crypto";
 import { mkdirSync as mkdirSync7, writeFileSync as writeFileSync6 } from "fs";
-import { join as join10 } from "path";
+import { join as join11 } from "path";
 var COMMANDS = [
   "bun test",
   "bun run typecheck",
@@ -2967,7 +3048,7 @@ function verify(repo, command) {
     return null;
   }
 }
-var cacheFile = () => join10(stateRoot(), "rechecks.json");
+var cacheFile = () => join11(stateRoot(), "rechecks.json");
 var readCache = () => readJson(cacheFile(), {});
 function keyFor(repo, command) {
   const state = gitOrNull(repo, ["rev-parse", "HEAD"]) ?? "";
@@ -2991,7 +3072,7 @@ function verifyCached(repo, command) {
   cache[key] = { result, ts: new Date().toISOString() };
   const entries = Object.entries(cache).sort((a, b) => b[1].ts.localeCompare(a[1].ts)).slice(0, 200);
   try {
-    mkdirSync7(join10(cacheFile(), ".."), { recursive: true });
+    mkdirSync7(join11(cacheFile(), ".."), { recursive: true });
     writeFileSync6(cacheFile(), JSON.stringify(Object.fromEntries(entries)));
   } catch {}
   return result;
@@ -3098,7 +3179,7 @@ function whyLine(db, repo, path, line) {
 // protocol/results.ts
 import { createHash as createHash4 } from "crypto";
 import { closeSync as closeSync3, lstatSync, mkdirSync as mkdirSync9, openSync as openSync3, readdirSync as readdirSync2, readFileSync as readFileSync6, readSync as readSync3, rmSync as rmSync3, statSync as statSync4, writeFileSync as writeFileSync7 } from "fs";
-import { dirname as dirname7, join as join12, resolve as resolve4 } from "path";
+import { dirname as dirname7, join as join13, resolve as resolve4 } from "path";
 
 // protocol/retire.ts
 function headAnchor(repo) {
@@ -3317,8 +3398,8 @@ function runFiles(command, cwd, repo) {
 
 // protocol/runlog.ts
 import { appendFileSync as appendFileSync2, mkdirSync as mkdirSync8 } from "fs";
-import { dirname as dirname6, join as join11 } from "path";
-var runsDir = (repo) => join11(captureRoot(), "runs", repoKey(repo));
+import { dirname as dirname6, join as join12 } from "path";
+var runsDir = (repo) => join12(captureRoot(), "runs", repoKey(repo));
 var runsFiles = (repo) => jsonl(runsDir(repo));
 
 class Keep {
@@ -3408,7 +3489,7 @@ async function trackRun(command, cwd = process.cwd()) {
       files = found.outputs.map((f) => f.path);
     } catch {}
   }
-  const file = join11(runsDir(repo), `${row.ts.toString().slice(0, 10)}.jsonl`);
+  const file = join12(runsDir(repo), `${row.ts.toString().slice(0, 10)}.jsonl`);
   mkdirSync8(dirname6(file), { recursive: true, mode: 448 });
   appendFileSync2(file, `${JSON.stringify(row)}
 `, { mode: 384 });
@@ -3421,7 +3502,7 @@ var DATA_MODES = {
   results: { label: "On", what: "Your agent records the numbers you rely on, with where they came from, and ANVC checks them whenever they're shown." }
 };
 var DEFAULT_DATA_MODE = "results";
-var everywhereFile = () => join12(stateHome(), "data.json");
+var everywhereFile = () => join13(stateHome(), "data.json");
 var projectFile = (repo) => marker(repo, "data.json");
 var readMode = (file) => {
   const mode = file ? readJson(file, null)?.mode : undefined;
@@ -3489,7 +3570,7 @@ function hashFile(path, size) {
   return { hash: `sampled:${h.digest("hex")}`, bytes: size };
 }
 var cached = null;
-var printsFile = () => join12(stateRoot(), "prints.json");
+var printsFile = () => join13(stateRoot(), "prints.json");
 function prints() {
   if (cached)
     return cached;
@@ -3522,7 +3603,7 @@ function folderFiles(root, every = false) {
     for (const name of names) {
       if (files.length >= MAX_FOLDER_FILES || name === ".git" || name === "node_modules")
         continue;
-      const path = join12(dir, name);
+      const path = join13(dir, name);
       let stat;
       try {
         stat = statSync4(path);
@@ -3699,6 +3780,22 @@ function sameNumber(written, found) {
   const candidates = [f.n, convert ? f.n * 100 : NaN, convert && f.percent ? f.n / 100 : NaN];
   return candidates.some((c) => Number.isFinite(c) && Math.abs(round(c) - w.n) < 0.000000001);
 }
+var RESULT_LIKE = /(?<![\w.\/-])(\d{1,3}(?:,\d{3})+(?:\.\d+)?%?|\d+\.\d+%?|\d+%)(?![\w.\/]|\s?(?:px|pt|em|rem|ms|kb|mb|gb)\b)/gi;
+function mentionedIn(prompt, results) {
+  const text = ownWords(prompt);
+  const said = new Set(contentWords(text).flatMap(forms));
+  const shared = (v) => contentWords(v.name).filter((w) => forms(w).some((f) => said.has(f))).length;
+  const numbers = [...text.matchAll(RESULT_LIKE)].map((m) => m[1]).filter((n) => significant(n) >= 2);
+  return results.filter((v) => {
+    if (v.status === "superseded")
+      return false;
+    const words = contentWords(v.name).length;
+    const hits = shared(v);
+    if (words >= 2 && hits >= 2 && hits >= words * 0.6)
+      return true;
+    return numbers.some((n) => (significant(n) >= 3 || hits >= 2) && sameNumber(n, v.value));
+  });
+}
 var sessionOf = (actor) => actor.kind === "agent" ? { agent: actor.agent, run_id: actor.session } : { agent: "person", run_id: "anvc-person" };
 function appendKept(repo, body, goal, why, actor, tier) {
   const record = {
@@ -3732,10 +3829,10 @@ function recordResult(repo, given, actor) {
   let source;
   if (input.source?.path) {
     const path = inside(repo, input.source.path);
-    const print = fingerprint(join12(repo, path));
+    const print = fingerprint(join13(repo, path));
     if (!print)
       notes.push(`${path} isn't here, so ANVC couldn't fingerprint it or check the value.`);
-    const read = print && input.source.key ? readValue(join12(repo, path), input.source.key) : null;
+    const read = print && input.source.key ? readValue(join13(repo, path), input.source.key) : null;
     if (input.source.key && print) {
       if (read === null)
         notes.push(`Couldn't find ${input.source.key} in ${path}.`);
@@ -3763,7 +3860,7 @@ function recordResult(repo, given, actor) {
   }
   const depends = (input.depends ?? []).map((p) => {
     const path = inside(repo, p);
-    const print = fingerprint(join12(repo, path));
+    const print = fingerprint(join13(repo, path));
     if (!print)
       notes.push(`${path} isn't here, so it can't be checked later.`);
     return { path, ...print ? { hash: print.hash, bytes: print.bytes } : {} };
@@ -4078,7 +4175,7 @@ function dataFiles(repo) {
     for (const e of entries) {
       if (out.length >= 2000 || bytes > 96 * 1024 * 1024)
         return;
-      const abs = join12(dir, e.name);
+      const abs = join13(dir, e.name);
       if (e.isDirectory()) {
         if (depth < 8 && !skipDir(e.name))
           walk(abs, depth + 1);
@@ -4703,7 +4800,7 @@ function goalTool(repo, name, args, actor) {
 // protocol/rules.ts
 import { readFileSync as readFileSync8, statSync as statSync6 } from "fs";
 import { homedir as homedir7 } from "os";
-import { basename as basename3, join as join13, resolve as resolve5 } from "path";
+import { basename as basename3, join as join14, resolve as resolve5 } from "path";
 var COMMIT = "commit";
 var shape = (x) => ({ name: x.name, applies: x.applies ?? [], source: x.source ?? null, text: x.text ?? null });
 function listRules(repo) {
@@ -4782,8 +4879,8 @@ function ruleText(repo, set) {
 function ruleFiles(repo) {
   const home = homedir7();
   const candidates = [
-    [join13(process.env.CLAUDE_CONFIG_DIR ?? join13(home, ".claude"), "CLAUDE.md"), "everywhere"],
-    [join13(process.env.CODEX_HOME ?? join13(home, ".codex"), "AGENTS.md"), "everywhere"],
+    [join14(process.env.CLAUDE_CONFIG_DIR ?? join14(home, ".claude"), "CLAUDE.md"), "everywhere"],
+    [join14(process.env.CODEX_HOME ?? join14(home, ".codex"), "AGENTS.md"), "everywhere"],
     [resolve5(repo, "AGENTS.md"), "project"],
     [resolve5(repo, "CLAUDE.md"), "project"]
   ];
@@ -5026,7 +5123,7 @@ import { existsSync as existsSync10, readFileSync as readFileSync12, statSync as
 // protocol/tools.ts
 import { existsSync as existsSync8, readdirSync as readdirSync3, readFileSync as readFileSync9 } from "fs";
 import { homedir as homedir8 } from "os";
-import { basename as basename4, join as join14, resolve as resolve6 } from "path";
+import { basename as basename4, join as join15, resolve as resolve6 } from "path";
 // scripts/hookfiles.ts
 var quoted = (path) => `"${path.replace(/["$`\\]/g, "\\$&")}"`;
 var isOurs = (entry) => /emitters\/claude-code\/(capture|inject|stop)\.ts/.test(JSON.stringify(entry));
@@ -5164,16 +5261,16 @@ function hooks(map, where, file, state, anvc = false) {
 function skills(dir, where, state, anvc = false) {
   let names = [];
   try {
-    names = readdirSync3(dir).filter((n) => existsSync8(join14(dir, n, "SKILL.md"))).sort();
+    names = readdirSync3(dir).filter((n) => existsSync8(join15(dir, n, "SKILL.md"))).sort();
   } catch {
     return [];
   }
-  return names.map((name) => ({ kind: "skill", name, where, state: state(name), anvc, file: tilde(join14(dir, name, "SKILL.md")) }));
+  return names.map((name) => ({ kind: "skill", name, where, state: state(name), anvc, file: tilde(join15(dir, name, "SKILL.md")) }));
 }
 function commands(paths, where, state, anvc) {
   const files = paths.flatMap((p) => {
     try {
-      return p.endsWith(".md") ? existsSync8(p) ? [p] : [] : readdirSync3(p).filter((n) => n.endsWith(".md")).map((n) => join14(p, n));
+      return p.endsWith(".md") ? existsSync8(p) ? [p] : [] : readdirSync3(p).filter((n) => n.endsWith(".md")).map((n) => join15(p, n));
     } catch {
       return [];
     }
@@ -5181,13 +5278,13 @@ function commands(paths, where, state, anvc) {
   return files.map((f) => ({ kind: "command", name: basename4(f, ".md"), where, state, anvc, file: tilde(f) }));
 }
 function claudeConfig() {
-  const legacy = join14(claudeDir(), ".config.json");
-  const file = existsSync8(legacy) ? legacy : join14(process.env.CLAUDE_CONFIG_DIR || homedir8(), ".claude.json");
+  const legacy = join15(claudeDir(), ".config.json");
+  const file = existsSync8(legacy) ? legacy : join15(process.env.CLAUDE_CONFIG_DIR || homedir8(), ".claude.json");
   return { file, data: json(file) };
 }
 function claudeCode(repo, root) {
   const dir = claudeDir();
-  const layers = [join14(dir, "settings.json"), ...repo ? [join14(repo, ".claude/settings.json"), join14(repo, ".claude/settings.local.json")] : []].map(json);
+  const layers = [join15(dir, "settings.json"), ...repo ? [join15(repo, ".claude/settings.json"), join15(repo, ".claude/settings.local.json")] : []].map(json);
   const merged = (key) => Object.assign({}, ...layers.map((l) => obj(l[key])));
   const last = (key) => layers.map((l) => l[key]).filter((v) => v !== undefined).at(-1);
   const config = claudeConfig();
@@ -5206,43 +5303,43 @@ function claudeCode(repo, root) {
   const out = [
     ...servers(config.data.mcpServers, "every project", config.file, userOn),
     ...servers(project.mcpServers, "this project", config.file, userOn),
-    ...repo ? servers(json(join14(repo, ".mcp.json")).mcpServers, "this project", join14(repo, ".mcp.json"), (name) => disabled.has(name) || refused.has(name) ? "off" : approved.has(name) || everyMcpjson ? "on" : "unknown") : [],
-    ...hooks(layers[0].hooks, "every project", join14(dir, "settings.json"), () => hooksOff ? "off" : "on"),
-    ...repo ? ["settings.json", "settings.local.json"].flatMap((name, i) => hooks(layers[i + 1].hooks, "this project", join14(repo, ".claude", name), () => hooksOff ? "off" : "on")) : [],
-    ...skills(join14(dir, "skills"), "every project", (n) => skillState(n)),
-    ...repo ? skills(join14(repo, ".claude/skills"), "this project", (n) => skillState(n)) : []
+    ...repo ? servers(json(join15(repo, ".mcp.json")).mcpServers, "this project", join15(repo, ".mcp.json"), (name) => disabled.has(name) || refused.has(name) ? "off" : approved.has(name) || everyMcpjson ? "on" : "unknown") : [],
+    ...hooks(layers[0].hooks, "every project", join15(dir, "settings.json"), () => hooksOff ? "off" : "on"),
+    ...repo ? ["settings.json", "settings.local.json"].flatMap((name, i) => hooks(layers[i + 1].hooks, "this project", join15(repo, ".claude", name), () => hooksOff ? "off" : "on")) : [],
+    ...skills(join15(dir, "skills"), "every project", (n) => skillState(n)),
+    ...repo ? skills(join15(repo, ".claude/skills"), "this project", (n) => skillState(n)) : []
   ];
   const enabled = merged("enabledPlugins");
-  const installed = obj(json(join14(dir, "plugins/installed_plugins.json")).plugins);
+  const installed = obj(json(join15(dir, "plugins/installed_plugins.json")).plugins);
   for (const [key, installs] of Object.entries(installed)) {
     const here = (Array.isArray(installs) ? installs : []).map(obj).filter((i) => i.scope === "user" || thisProject(i.projectPath));
     const install = here.at(-1);
     if (!install || typeof install.installPath !== "string")
       continue;
     const path = install.installPath;
-    const manifest = json(join14(path, ".claude-plugin/plugin.json"));
+    const manifest = json(join15(path, ".claude-plugin/plugin.json"));
     const name = typeof manifest.name === "string" ? manifest.name : key.split("@")[0];
     const state = enabled[key] === true ? "on" : enabled[key] === false ? "off" : "unknown";
     const anvc = name === "anvc";
-    out.push({ kind: "plugin", name, where: here.some((i) => i.scope === "user") ? "every project" : "this project", state, anvc, file: tilde(join14(path, ".claude-plugin/plugin.json")) });
+    out.push({ kind: "plugin", name, where: here.some((i) => i.scope === "user") ? "every project" : "this project", state, anvc, file: tilde(join15(path, ".claude-plugin/plugin.json")) });
     const within = (p) => resolve6(path, p);
-    const mcp = typeof manifest.mcpServers === "string" || Array.isArray(manifest.mcpServers) ? list(manifest.mcpServers).map((f) => [within(f), json(within(f))]) : manifest.mcpServers ? [[join14(path, ".claude-plugin/plugin.json"), { mcpServers: manifest.mcpServers }]] : [[join14(path, ".mcp.json"), json(join14(path, ".mcp.json"))]];
+    const mcp = typeof manifest.mcpServers === "string" || Array.isArray(manifest.mcpServers) ? list(manifest.mcpServers).map((f) => [within(f), json(within(f))]) : manifest.mcpServers ? [[join15(path, ".claude-plugin/plugin.json"), { mcpServers: manifest.mcpServers }]] : [[join15(path, ".mcp.json"), json(join15(path, ".mcp.json"))]];
     for (const [file, data] of mcp)
       out.push(...servers(data.mcpServers ?? data, name, file, (s) => state === "on" && disabled.has(s) ? "off" : state, anvc));
-    const hookFiles = typeof manifest.hooks === "string" || Array.isArray(manifest.hooks) ? list(manifest.hooks).map((f) => [within(f), json(within(f))]) : manifest.hooks ? [[join14(path, ".claude-plugin/plugin.json"), obj(manifest.hooks)]] : [[join14(path, "hooks/hooks.json"), json(join14(path, "hooks/hooks.json"))]];
+    const hookFiles = typeof manifest.hooks === "string" || Array.isArray(manifest.hooks) ? list(manifest.hooks).map((f) => [within(f), json(within(f))]) : manifest.hooks ? [[join15(path, ".claude-plugin/plugin.json"), obj(manifest.hooks)]] : [[join15(path, "hooks/hooks.json"), json(join15(path, "hooks/hooks.json"))]];
     for (const [file, data] of hookFiles)
       out.push(...hooks(data.hooks ?? data, name, file, () => hooksOff ? "off" : state, anvc));
-    for (const folder of [join14(path, "skills"), ...list(manifest.skills).map(within)]) {
+    for (const folder of [join15(path, "skills"), ...list(manifest.skills).map(within)]) {
       out.push(...skills(folder, name, (s) => state === "on" ? skillState(`${name}:${s}`, s) : state, anvc));
     }
-    out.push(...commands([join14(path, "commands"), ...list(manifest.commands).map(within)], name, state, anvc));
+    out.push(...commands([join15(path, "commands"), ...list(manifest.commands).map(within)], name, state, anvc));
   }
   return out;
 }
 var snake = (event) => event.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
 function codex(repo) {
   const dir = codexDir();
-  const file = join14(dir, "config.toml");
+  const file = join15(dir, "config.toml");
   let config = {};
   try {
     config = obj(Bun.TOML.parse(readFileSync9(file, "utf8")));
@@ -5256,15 +5353,15 @@ function codex(repo) {
   return [
     ...servers(config.mcp_servers, "every project", file, (_, entry) => entry.enabled === false ? "off" : "on"),
     ...hooks(inline, "every project", file, hookState(file)),
-    ...hooksFile(join14(dir, "hooks.json"), "every project"),
-    ...repo ? hooksFile(join14(repo, ".codex/hooks.json"), "this project") : []
+    ...hooksFile(join15(dir, "hooks.json"), "every project"),
+    ...repo ? hooksFile(join15(repo, ".codex/hooks.json"), "this project") : []
   ];
 }
 function cursor(repo) {
-  const dirs = [[cursorDir(), "every project"], ...repo ? [[join14(repo, ".cursor"), "this project"]] : []];
+  const dirs = [[cursorDir(), "every project"], ...repo ? [[join15(repo, ".cursor"), "this project"]] : []];
   return dirs.flatMap(([dir, where]) => [
-    ...servers(json(join14(dir, "mcp.json")).mcpServers, where, join14(dir, "mcp.json"), () => "unknown"),
-    ...hooks(json(join14(dir, "hooks.json")).hooks, where, join14(dir, "hooks.json"), () => "on")
+    ...servers(json(join15(dir, "mcp.json")).mcpServers, where, join15(dir, "mcp.json"), () => "unknown"),
+    ...hooks(json(join15(dir, "hooks.json")).hooks, where, join15(dir, "hooks.json"), () => "on")
   ]);
 }
 var KIND_ORDER = ["mcp", "plugin", "skill", "command", "hook"];
@@ -5413,6 +5510,77 @@ function toolsText(agents, notes) {
 
 // protocol/status.ts
 import { readFileSync as readFileSync10 } from "fs";
+
+// protocol/repeats.ts
+var SUBCOMMANDS = new Set(["git", "npm", "npx", "pnpm", "yarn", "bun", "pip", "pip3", "uv", "poetry", "cargo", "go", "docker", "make", "conda", "brew", "apt", "apt-get"]);
+var LOOKING = new Set(["ls", "cat", "head", "tail", "less", "grep", "rg", "find", "wc", "nl", "echo", "pwd", "cd", "which", "file", "stat", "tree", "diff", "true"]);
+var PATHY = /^[\w./-]+\.[A-Za-z0-9]{1,5}$|\//;
+function firstLine(command) {
+  let line = command.split(`
+`)[0].trim();
+  line = line.replace(/^(?:cd\s+\S+\s*(?:&&|;)\s*)+/, "");
+  const words = line.split(/\s+/).filter(Boolean);
+  while (words.length && /^\w+=/.test(words[0]))
+    words.shift();
+  return words;
+}
+function commandKey(command) {
+  const words = firstLine(command);
+  const tool = words[0]?.split("/").at(-1);
+  if (!tool || LOOKING.has(tool) || tool === "sed" && words.includes("-n"))
+    return null;
+  const rest = words.slice(1).filter((w) => !w.startsWith("-") && !/^<<|^['"]?[A-Z]+['"]?$/.test(w));
+  if (SUBCOMMANDS.has(tool))
+    return { tool, key: [tool, rest[0] ?? ""].join(" ").trim() };
+  if (/^python[\d.]*$/.test(tool)) {
+    const module = words.indexOf("-m");
+    if (module > 0 && words[module + 1])
+      return { tool, key: `python -m ${words[module + 1]}` };
+    return { tool, key: ["python", ...rest.filter((w) => PATHY.test(w)).sort()].join(" ") };
+  }
+  return { tool, key: [tool, ...rest.filter((w) => PATHY.test(w)).sort()].join(" ") };
+}
+function failedBefore(root, session, command, days = 30) {
+  const here = commandKey(command);
+  if (!here)
+    return null;
+  const missing = (r) => /command not found|No such file or directory|not recognized as/i.test(r.output ?? "");
+  const failures = captureRows(root, undefined, lastDays(days), [here.tool]).filter((r) => r.tool === "Bash" && r.ok === false && r.command && r.session_id && r.session_id !== session).filter((r) => {
+    const there = commandKey(r.command);
+    return there !== null && (missing(r) ? there.tool === here.tool : there.key === here.key);
+  }).sort((a, b) => b.ts.localeCompare(a.ts));
+  for (const r of failures) {
+    if (networkCause(r.command, r.output ?? "") && Date.now() - Date.parse(r.ts) > NETWORK_MS)
+      continue;
+    const list = captureRows(root, undefined, lastDays(days), [JSON.stringify(r.session_id)]).filter((l) => l.session_id === r.session_id && l.tool === "Bash" && l.command).sort((a, b) => a.ts.localeCompare(b.ts));
+    const at = list.findIndex((l) => l.ts === r.ts && l.command === r.command);
+    const later = list.slice(at + 1);
+    const key = commandKey(r.command).key;
+    if (later.some((l) => l.ok === true && commandKey(l.command)?.key === key))
+      continue;
+    const next = later.find((l) => l.ok === true && commandKey(l.command) !== null);
+    return {
+      key,
+      command: r.command.split(`
+`)[0].slice(0, 160),
+      error: failureLine(r.command, r.output ?? "").slice(0, 200),
+      network: networkCause(r.command, r.output ?? "") !== null,
+      ts: r.ts,
+      after: next ? next.command.split(`
+`)[0].slice(0, 160) : null
+    };
+  }
+  return null;
+}
+var NETWORK_MS = 6 * 3600000;
+function repeatReason(r) {
+  if (r.network) {
+    return `anvc: \`${r.command}\` failed in an earlier session here at ${r.ts.slice(0, 16).replace("T", " ")} UTC, ${r.error.replace(/^network: /, "by the network: ")}. That can pass with time. ANVC stopped it this once; run it again if you still need it, or get the same data from another source.`;
+  }
+  return `anvc: \`${r.command}\` failed in an earlier session here on ${r.ts.slice(0, 10)}${r.error ? `, with "${r.error}"` : ""}. That session did not get it to work.` + (r.after ? ` After it, that session ran \`${r.after}\` without an error.` : "") + " ANVC stopped it this once. If something changed since then, run it again.";
+}
+
+// protocol/status.ts
 var ITEM_LABELS = { next: "Up next", doing: "In progress", done: "Done", dropped: "Dropped" };
 function readItems(records) {
   const items = new Map;
@@ -5511,12 +5679,20 @@ function changeItem(repo, id, change, actor) {
 var LIVE_MS = 30 * 60000;
 var agentName = (agent, from = null) => agent === "person" ? from ? "Someone" : "You" : AGENT_NAMES[agent ?? "claude-code"] ?? agent ?? "An agent";
 var INSERTED = /^(<[a-z][\w-]*[\s>]|\[Request interrupted|(\[Image #\d+\]\s*)+$)/i;
-function firstLine(text) {
+function firstLine2(text) {
   const line = printable(text.split(`
 `).find((l) => l.trim()) ?? "").trim();
   return line.length > 120 ? `${line.slice(0, 119)}\u2026` : line;
 }
 var fromItem = (i) => ({ title: i.title, source: "item", item: i.id, goal: i.goal, subagent: null, session: i.session, since: i.since, from: i.from });
+function doingSince(rows, root) {
+  const own = rows.filter((r) => !r.agent_id);
+  const edited = editedFiles(own, root);
+  if (edited.length)
+    return `Editing ${edited.at(-1)}${edited.length > 1 ? ` and ${edited.length - 1} more` : ""}`;
+  const ran = own.findLast((r) => r.tool === "Bash" && r.command && commandKey(r.command));
+  return ran ? `Running \`${firstLine2(ran.command).slice(0, 80)}\`` : null;
+}
 function working(root, items, now, db) {
   const rows = captureRows(root, undefined, lastDays(2, now)).filter((r) => r.session_id).sort((a, b) => a.ts.localeCompare(b.ts));
   const doing = items.filter((i) => i.state === "doing").sort((a, b) => b.since.localeCompare(a.since));
@@ -5539,9 +5715,10 @@ function working(root, items, now, db) {
       const asked = list.findLast((r) => r.prompt && !INSERTED.test(r.prompt.trimStart()));
       const goal = asked && db ? db.prepare(`SELECT intent FROM records WHERE run_id = ? AND ts > ? AND intent_source = 'authored' AND result IS NULL
         ORDER BY ts DESC LIMIT 1`).get(session, asked.ts)?.intent : undefined;
+      const work = goal ? null : doingSince(list.filter((r) => !asked || r.ts >= asked.ts), root);
       out.push({
-        title: goal ? firstLine(goal) : asked ? firstLine(asked.prompt) : null,
-        source: goal ? "goal" : asked ? "prompt" : null,
+        title: goal ? firstLine2(goal) : work,
+        source: goal ? "goal" : work ? "work" : null,
         item: null,
         goal: null,
         agent,
@@ -5710,7 +5887,7 @@ function lines(s, session, now) {
   const goal = (id) => id && s.goals[id] ? ` (for ${printable(s.goals[id])})` : "";
   return {
     now: s.now.map((w) => {
-      const title = w.source === "prompt" ? `"${w.title}"` : w.title ?? "no task stated";
+      const title = w.title ?? "no task stated";
       const item = w.item ? `${goal(w.goal)}, item ${w.item}` : "";
       if (!w.live)
         return `- ${quote(title, w.from)}${item}, marked in progress ${ago(w.since, now)}${w.from ? "" : ` by ${w.agent === "You" ? "the person" : printable(w.agent)}`}`;
@@ -5773,7 +5950,7 @@ var STATUS_TOOLS = [
       type: "object",
       properties: {
         id: { type: "string", description: "To change an item: its id, from anvc_status. Leave it out to add one." },
-        title: { type: "string", description: "To add: what was asked for, in one line under 200 characters. To change: a new title." },
+        title: { type: "string", description: "To add: the work, in your own words like a commit subject, not the person's message; one line under 200 characters. To change: a new title." },
         state: { type: "string", enum: [...ITEM_STATES], description: "next: not started. doing: you're on it. done: finished. dropped: no longer wanted. A new item starts as next." },
         goal: { type: "string", description: "The id of the goal it's for, from anvc_goals." }
       }
@@ -5838,9 +6015,9 @@ function statusCommand(repo, positional, argv) {
 import { spawn as spawn2 } from "child_process";
 import { randomBytes as randomBytes2, timingSafeEqual } from "crypto";
 import { closeSync as closeSync4, existsSync as existsSync9, mkdirSync as mkdirSync11, openSync as openSync4, readFileSync as readFileSync11 } from "fs";
-import { dirname as dirname9, join as join15 } from "path";
-var CLONE_SERVER = join15(HOME, "server", "inspect.ts");
-var SERVER = existsSync9(CLONE_SERVER) ? CLONE_SERVER : join15(HOME, "dist", "inspect.js");
+import { dirname as dirname9, join as join16 } from "path";
+var CLONE_SERVER = join16(HOME, "server", "inspect.ts");
+var SERVER = existsSync9(CLONE_SERVER) ? CLONE_SERVER : join16(HOME, "dist", "inspect.js");
 var PORTS = "7451-7470";
 function projectOf(folder) {
   const top = gitOrNull(folder, ["rev-parse", "--show-toplevel"]);
@@ -5848,7 +6025,7 @@ function projectOf(folder) {
     throw new Error(`${folder} isn't in a git repository with a working folder.`);
   return top;
 }
-var place2 = (top, ext) => join15(stateRoot(), "ui", `${repoKey(top)}.${ext}`);
+var place2 = (top, ext) => join16(stateRoot(), "ui", `${repoKey(top)}.${ext}`);
 var recordFile = (top) => place2(top, "json");
 async function ask(port, top) {
   try {
@@ -5941,14 +6118,14 @@ async function openWorkLog(folder, options = {}) {
 // protocol/sources.ts
 import { appendFileSync as appendFileSync3, mkdirSync as mkdirSync12 } from "fs";
 import { createHash as createHash5, randomBytes as randomBytes3 } from "crypto";
-import { dirname as dirname10, join as join16, resolve as resolve7 } from "path";
+import { dirname as dirname10, join as join17, resolve as resolve7 } from "path";
 var MAX_SOURCE = 64 * 1024;
 var MAX_ASKED = 2000;
 var MAX_READ = 4 * 1024 * 1024;
 var DOCUMENT = /\.(pdf|md|markdown|txt|rst|tex|bib|html?|csv|tsv|jsonl)$/i;
 var PDF = /\.pdf$/i;
 var str = (v) => typeof v === "string" && v.trim() ? v : null;
-var folder = (repo) => join16(captureRoot(), repoKey(repo), "sources");
+var folder = (repo) => join17(captureRoot(), repoKey(repo), "sources");
 function isDocument(path, cwd) {
   if (!DOCUMENT.test(path) || path.split(/[\\/]/).some((p) => p.length > 1 && p.startsWith(".") && p !== ".."))
     return false;
@@ -6005,7 +6182,7 @@ function keepSources(repo, payload, call, cwd, agent) {
     return 0;
   const ts = new Date().toISOString();
   const session = str(payload.session_id);
-  const file = join16(folder(repo), `${ts.slice(0, 10)}.jsonl`);
+  const file = join17(folder(repo), `${ts.slice(0, 10)}.jsonl`);
   const rows = found.flatMap((f) => {
     const text = f.text === null ? null : scrub(headTail(f.text, MAX_SOURCE), MAX_SOURCE * 2);
     const hash = createHash5("sha256").update(`${f.url ?? f.path ?? f.query}
@@ -6479,7 +6656,7 @@ var sameDir = (a, b) => existsSync10(a) && existsSync10(b) && samePath(a) === sa
 var knownRepo = !repo.includes("${") && (sameDir(revParse("--show-toplevel") || "\x00", repo) || revParse("--is-bare-repository") === "true");
 var shadowed = process.env.ANVC_PLUGIN === "1" && (() => {
   try {
-    return Boolean(JSON.parse(readFileSync12(join17(repo, ".mcp.json"), "utf8")).mcpServers?.anvc);
+    return Boolean(JSON.parse(readFileSync12(join18(repo, ".mcp.json"), "utf8")).mcpServers?.anvc);
   } catch {
     return false;
   }

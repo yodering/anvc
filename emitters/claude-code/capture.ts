@@ -14,7 +14,7 @@
  */
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { captureFile, MAX_OUTPUT, trimOutput as trim } from "../../protocol/rawlog";
+import { captureFile, keepOutput } from "../../protocol/rawlog";
 import { scrub } from "../../protocol/scrub";
 import { repoRoot } from "../../protocol/activity";
 import { readPolicy } from "../../protocol/policy";
@@ -107,7 +107,9 @@ try {
      * by shape — so what survives is decided by the rules, not by a
      * performance guard borrowed from somewhere else.
      */
-    output: text ? trim(scrub(text, MAX_OUTPUT * 2)) : null,
+    // Long output keeps its head and its end, where a failure is printed, before
+    // the scrub's cap can cut the end off.
+    output: text ? keepOutput(text, scrub) : null,
   };
 
   // A subagent's start and stop, and its own tool calls, carry its id, which

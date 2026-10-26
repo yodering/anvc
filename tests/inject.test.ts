@@ -197,6 +197,50 @@ test("an unrelated prompt is answered with silence", async () => {
   }
 }, 60_000);
 
+test("a prompt names a record by most of its title, not by a word it shares", async () => {
+  const { repo, state } = fixture();
+  appendRecord(repo, abandoned("Pilot contrastive constraint decoding on the categorized violations", "washout undid the fixes", []));
+  appendRecord(repo, rec({ intent: { goal: "Rewrite the main text of the paper in the post-review order" } }));
+  const ask = (session: string, prompt: string) => inject("UserPromptSubmit", { session_id: session, cwd: repo, prompt }, state).context;
+
+  // A prompt about something else, with numbers, and one that shares two of
+  // seven title words: neither is asking about either record.
+  expect(ask("s1", "make the badges 24px with a 12px radius and 10% opacity")).toBeNull();
+  expect(ask("s2", "the paper text reads better now")).toBeNull();
+  // Three of the six words of the first title, in other words around them.
+  expect(ask("s3", "can we rerun contrastive decoding on the violations?")).toContain("Pilot contrastive constraint decoding");
+}, 60_000);
+
+test("what was pasted, or handed back by a subagent, doesn't pick records", async () => {
+  const { repo, state } = fixture();
+  appendRecord(repo, abandoned("Cache the ref index in memory", "goes stale after any write", []));
+  const ask = (session: string, prompt: string) => inject("UserPromptSubmit", { session_id: session, cwd: repo, prompt }, state).context;
+
+  expect(ask("s1", 'is this ok? <pasted_content id="1">Cache the ref index in memory so reads are fast</pasted_content>')).toBeNull();
+  expect(ask("s2", '<agent-message from="a1">cache the ref index in memory</agent-message>')).toBeNull();
+  expect(ask("s3", "should we cache the ref index in memory?")).toContain("Cache the ref index in memory");
+}, 60_000);
+
+test("an older version of a record, and a map written on its own, aren't brought up", async () => {
+  const { repo, state } = fixture();
+  const old = abandoned("Cache the ref index in memory", "goes stale after any write", []);
+  appendRecord(repo, old);
+  appendRecord(repo, { ...abandoned("Cache the ref index in memory and on disk", "two writers corrupt it", []), supersedes: old.id });
+  appendRecord(repo, rec({ intent: { goal: "Map: ref index", why: "From the sessions." }, map: { part: "ref index", does: "Keeps the ref index in memory." } }));
+
+  const context = inject("UserPromptSubmit", { session_id: "s1", cwd: repo, prompt: "should we cache the ref index in memory?" }, state).context ?? "";
+  expect(context).toContain("and on disk");
+  expect(context.match(/Cache the ref index in memory/g)).toHaveLength(1);
+  expect(context).not.toContain("Map:");
+}, 60_000);
+
+test("prob, written for probably, doesn't bring up a probe", async () => {
+  const { repo, state } = fixture();
+  appendRecord(repo, abandoned("Retrain the probe", "it learned the prompt length", []));
+  expect(inject("UserPromptSubmit", { session_id: "s1", cwd: repo, prompt: "ok prob retrain it later" }, state).context).toBeNull();
+  expect(inject("UserPromptSubmit", { session_id: "s2", cwd: repo, prompt: "should we retrain the probes?" }, state).context).toContain("Retrain the probe");
+}, 60_000);
+
 test("the same records are not repeated to the same session", async () => {
   const { repo, state } = fixture();
   appendRecord(repo, abandoned("Try a separate summarizer model for intent", "less information", []));

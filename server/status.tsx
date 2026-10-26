@@ -56,7 +56,7 @@ function NowRow({ w, goals }: { w: Working; goals: Record<string, string> }) {
   return (
     <li class="status-row">
       <span class={`status-title${w.title ? "" : " is-empty"}`}>
-        {w.source === "prompt" || w.from ? `“${w.title}”` : w.title ?? "No task stated"}
+        {w.from ? `“${w.title}”` : w.title ?? "No task stated"}
         {w.goal && goals[w.goal] && <small>for {goals[w.goal]}</small>}
       </span>
       <span class="status-meta">{w.from ? `From ${w.from}` : who}{!w.live && w.agent !== "You" ? ", not running" : ""}</span>

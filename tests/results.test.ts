@@ -5,7 +5,7 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { checkResult, describe, fingerprint, listResults, readValue, recordResult, recordStatus, sameNumber, whence } from "../protocol/results";
+import { checkResult, describe, fingerprint, listResults, mentionedIn, readValue, recordResult, recordStatus, sameNumber, whence, type ResultView } from "../protocol/results";
 import { appendRecord } from "../protocol/record";
 import { git, gitRepo, rec, runHook, setEnv, tmp, tool, writeCapture } from "./helpers";
 
@@ -349,4 +349,25 @@ test("a superseded result isn't flagged for what changed after it", () => {
   const was = all.find((r) => r.id === old.id)!;
   expect(was.status).toBe("superseded");
   expect(checkResult(p.repo, was, all).stale).toBe(false);
+});
+
+test("a prompt names a result by a number written like one, or by most of its name", () => {
+  const view = (name: string, value: string, status = "current") => ({ name, value, status }) as unknown as ResultView;
+  const all = [
+    view("Washout fixes at alpha 1", "10"),
+    view("McNemar one-sided p, A vs B fixes", "0.1239"),
+    view("Boundary separation at the think token, 14B", "0.3006"),
+    view("Probe accuracy on the held-out split", "0.475"),
+    view("Old boundary separation, 14B", "0.31", "superseded"),
+  ];
+  const names = (prompt: string) => mentionedIn(prompt, all).map((v) => v.name);
+
+  // Sizes, counts and a percent of something else are not results.
+  expect(names("make the badges 24px with a 12px radius and 10% opacity")).toEqual([]);
+  expect(names("fix the 12 failing tests in the 48 files")).toEqual([]);
+  // Three significant digits name a value on their own; two need the name.
+  expect(names("the paper still says 0.3006 there")).toEqual(["Boundary separation at the think token, 14B"]);
+  expect(names("is it 48%?")).toEqual([]);
+  expect(names("is the held-out probe accuracy 48%?")).toEqual(["Probe accuracy on the held-out split"]);
+  expect(names("what was the boundary separation at the think token?")).toEqual(["Boundary separation at the think token, 14B"]);
 });

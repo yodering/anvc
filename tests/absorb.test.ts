@@ -189,3 +189,23 @@ test("an update maps the project's parts, keeps only folders that exist, and lea
   expect(parts.map((p) => [p.part, p.owns])).toEqual([["the cloud runner", ["cloud/"]]]);
   expect(parts[0]!.layer).toBe("edge");
 });
+
+test("an update to a part keeps the decisions an agent recorded on it", () => {
+  const { repo, capture } = project();
+  Bun.spawnSync(["mkdir", "-p", join(repo, "cloud")]);
+  writeFileSync(join(repo, "cloud/runner.py"), "x\n");
+  Bun.spawnSync(["git", "add", "."], { cwd: repo });
+  Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "files"], { cwd: repo });
+  setAbsorbMode(repo, "claude");
+  absorb(repo, { runner: answering({ goals: [], rules: [], map: [{ part: "the cloud runner", does: "Runs the lanes.", owns: ["cloud/"] }] }), captureRoot: capture });
+  const first = withIndex(repo, (db) => partMaps(db))[0]!;
+  const decision = { what: "One lane per machine", because: "Two lanes on one GPU ran at half speed each." };
+  appendRecord(repo, rec({ intent: { goal: "Record how the cloud runner places lanes" }, supersedes: first.id,
+    map: { part: "the cloud runner", does: "Runs the lanes.", owns: ["cloud/"], decisions: [decision] } }));
+
+  writeCapture(repo, [{ session_id: "s2", event: "UserPromptSubmit", prompt: "Runs should go to rented machines now." }], capture);
+  absorb(repo, { runner: answering({ goals: [], rules: [], map: [{ part: "the cloud runner", does: "Runs the lanes on rented machines.", owns: ["cloud/"] }] }), captureRoot: capture });
+  const part = withIndex(repo, (db) => partMaps(db))[0]!;
+  expect(part.does).toBe("Runs the lanes on rented machines.");
+  expect(part.decisions).toEqual([decision]);
+});

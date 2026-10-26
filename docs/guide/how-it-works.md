@@ -35,10 +35,13 @@ GitHub, which stores them without knowing what they are; GitLab, Bitbucket and
 others haven't been tested yet. `anvc init` adds the same lines without the
 rest of setup.
 
-In Claude Code, ANVC shows the agent relevant dead ends without being asked:
-when it opens a file that has one, and a short list when a session starts. It
-says nothing otherwise, because adding unrelated context to every prompt costs
-time and money without helping the agent.
+In Claude Code, ANVC shows the agent past work without being asked: a short
+list of open dead ends when a session starts, a record when your prompt uses
+most of its title, and an earlier failure when a command fails the same way or
+is about to run again after failing in another session. A failure the network
+caused, such as a site refusing requests, is named as one and stops the command
+only for six hours. ANVC says nothing otherwise, because adding unrelated
+context to every prompt costs time and money without helping the agent.
 
 ## The Project page
 

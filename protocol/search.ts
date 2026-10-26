@@ -167,13 +167,59 @@ export function similarErrors(db: Database, line: string, limit = 3): RecordHit[
  * the lines that mattered were "Expected: 3" and "Received: 6" above it. So
  * the last lines that read like an error win, and the last line only when
  * none does.
+ *
+ * An exception line wins over both. A Python traceback ends with it, and the
+ * header and frames above it say where, not what: read by words alone, a
+ * failed fetch was summed up as "Traceback (most recent call last):", since
+ * `\berror` can't match inside "JSONDecodeError".
  */
 export function errorLine(output: string): string {
   const lines = output.split("\n").map((l) => l.trim()).filter(Boolean);
-  const shaped = /\b(error|exception|failed|fail:|expected|received|cannot|could not|not found|no such|denied|refused|timed? ?out|traceback|panic|fatal|undefined is not|assert)/i;
+  const exception = lines.findLast((l) => EXCEPTION.test(l));
+  if (exception) return exception.slice(0, 300);
+  const shaped = /(?:error|exception)\b|\b(failed|fail:|expected|received|cannot|could not|not found|no such|denied|refused|timed? ?out|traceback|panic|fatal|undefined is not|assert)/i;
   const noise = /^(ran \d+ tests?|\d+ (pass|fail)|\d+ expect\(\) calls|exit code \d+$)/i;
   // The last few error lines together, since one alone ("Received: 6") says
   // too little to match on and runners split an error across lines.
   const errors = lines.filter((l) => shaped.test(l) && !noise.test(l)).slice(-3);
   return (errors.length ? errors.join(" ") : lines.at(-1) ?? "").slice(0, 300);
 }
+
+/** "json.decoder.JSONDecodeError: Expecting value", "TypeError: x is undefined". */
+const EXCEPTION = /^(?:[\w.]+\.)?[A-Z]\w*(?:Error|Exception)(?::\s|$)/;
+
+/** A command that goes over the network: a fetch, a clone, an install. */
+const FETCHES = /https?:\/\/|\b(?:curl|wget|httpie|requests|urllib|aiohttp|fetch|axios|ssh|scp|rsync)\b|\bgit\s+(?:clone|fetch|pull|push|ls-remote)\b|\b(?:pip3?|uv|npm|pnpm|yarn|bun)\s+(?:install|add)\b|\bgh\s+api\b/i;
+
+const CAUSES: Array<[RegExp, string]> = [
+  [/HTTP\/[\d.]+\s+429|HTTP Error 429|\b429 Too Many Requests|Too Many Requests|status(?:\s*code)?\s*[:=]?\s*429\b|rate.?limit/i, "rate limited (HTTP 429)"],
+  [/HTTP\/[\d.]+\s+403|HTTP Error 403|\b403 Forbidden|status(?:\s*code)?\s*[:=]?\s*403\b|captcha|cf-chl|Just a moment\.\.\.|Attention Required!/i, "blocked (HTTP 403 or a bot check)"],
+  [/HTTP\/[\d.]+\s+50[234]|HTTP Error 50[234]|\b50[234] (?:Bad Gateway|Service Unavailable|Gateway Time-?out)|status(?:\s*code)?\s*[:=]?\s*50[234]\b/i, "server unavailable (HTTP 5xx)"],
+  [/Could not resolve host|ENOTFOUND|EAI_AGAIN|Name or service not known|Temporary failure in name resolution/i, "host not found"],
+  [/Connection reset|ECONNRESET|ConnectionResetError|Recv failure|Empty reply from server|RemoteDisconnected/i, "connection reset"],
+  [/Connection refused|ECONNREFUSED|Failed to connect|ConnectionRefusedError/i, "connection refused"],
+  [/\btimed out\b|ETIMEDOUT|ReadTimeout|ConnectTimeout|socket\.timeout/i, "timed out"],
+  // `curl -s` hides the status: a refusal reaches the parser as an empty
+  // reply, or as an HTML page where JSON was expected.
+  [/Expecting value: line 1 column 1 \(char 0\)|Unexpected end of JSON input|Unexpected token '?<'?|is not valid JSON/i, "empty or non-JSON reply, likely refused"],
+];
+
+/**
+ * Why a command that goes over the network failed, when the network is the
+ * reason: "network: rate limited (HTTP 429) from dblp.org". Null for anything
+ * else.
+ *
+ * Such a failure can pass with time, so it isn't a dead end. Read as one, a
+ * fetch DBLP rate-limited was stopped the next session as an approach that
+ * didn't work, and its summary said only "Traceback".
+ */
+export function networkCause(command: string, output: string): string | null {
+  if (!FETCHES.test(command)) return null;
+  const cause = CAUSES.find(([pattern]) => pattern.test(output))?.[1];
+  if (!cause) return null;
+  const host = /https?:\/\/([^/\s"'?#]+)/.exec(command)?.[1];
+  return `network: ${cause}${host ? ` from ${host}` : ""}`;
+}
+
+/** What failed, in one line: the network cause when there is one, else the error line. */
+export const failureLine = (command: string, output: string): string => networkCause(command, output) ?? errorLine(output);

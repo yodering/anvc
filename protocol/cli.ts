@@ -866,8 +866,14 @@ switch (command) {
     if (!out) console.log(days.map((d) => d.page).join("\n"));
     else {
       mkdirSync(resolve(out), { recursive: true });
-      for (const d of days) writeFileSync(join(resolve(out), `${d.day}.md`), d.page);
-      console.log(`Wrote ${days.length} page${days.length === 1 ? "" : "s"} to ${out}: ${days.map((d) => `${d.day}.md`).join(", ")}`);
+      // A folder like docs/research_log/ already holds day pages a person
+      // wrote. Only a page this command wrote is written over.
+      const ours = (file: string) => { try { return readFileSync(file, "utf8").includes("Written by anvc export"); } catch { return true; } };
+      const written = days.filter((d) => ours(join(resolve(out), `${d.day}.md`)));
+      for (const d of written) writeFileSync(join(resolve(out), `${d.day}.md`), d.page);
+      const left = days.filter((d) => !written.includes(d));
+      if (written.length) console.log(`Wrote ${written.length} page${written.length === 1 ? "" : "s"} to ${out}: ${written.map((d) => `${d.day}.md`).join(", ")}`);
+      if (left.length) console.error(`Left ${left.map((d) => `${d.day}.md`).join(", ")} alone: ${left.length === 1 ? "it was" : "they were"} not written by anvc export.`);
     }
     if (skipped) console.error(skipped);
     break;

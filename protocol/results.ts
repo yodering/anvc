@@ -27,7 +27,7 @@ import { gitOrNull } from "./git";
 import { marker } from "./localonly";
 import { appendRecord, defaultTier, readRecords, tierOf, ulid, type CheckpointRecord, type ResultStatus, type Tier } from "./record";
 import { headAnchor } from "./retire";
-import { remoteOf } from "./query";
+import { contentWords, forms, ownWords, remoteOf } from "./query";
 import { below, captureFiles, isRepo, readJson, readJsonl, realInside, samePath, stateRoot, writeJson } from "./rawlog";
 import { stateHome } from "./version";
 import { flags, onlyReads } from "./runs";
@@ -364,6 +364,36 @@ export function sameNumber(written: string, found: string): boolean {
   const convert = w.percent || significant(written) > 1;
   const candidates = [f.n, convert ? f.n * 100 : NaN, convert && f.percent ? f.n / 100 : NaN];
   return candidates.some((c) => Number.isFinite(c) && Math.abs(round(c) - w.n) < 1e-9);
+}
+
+/**
+ * A number written the way a result is: with a decimal point, a percent sign
+ * or thousands separators, and no unit after it. Versions, dates and sizes in
+ * pixels are left out.
+ */
+const RESULT_LIKE = /(?<![\w.\/-])(\d{1,3}(?:,\d{3})+(?:\.\d+)?%?|\d+\.\d+%?|\d+%)(?![\w.\/]|\s?(?:px|pt|em|rem|ms|kb|mb|gb)\b)/gi;
+
+/**
+ * The results a prompt names: most of a result's name, or a number written
+ * the way a result is. A number with three or more significant digits counts
+ * alone; one with two counts when two words of the result's name are there too.
+ *
+ * Any two digits used to count. In a paper's repository, "make the badges
+ * 24px with a 12px radius and 10% opacity" brought up a count of 24, a count
+ * of 10 and a p-value of 0.1239, read as 12%.
+ */
+export function mentionedIn(prompt: string, results: ResultView[]): ResultView[] {
+  const text = ownWords(prompt);
+  const said = new Set(contentWords(text).flatMap(forms));
+  const shared = (v: ResultView) => contentWords(v.name).filter((w) => forms(w).some((f) => said.has(f))).length;
+  const numbers = [...text.matchAll(RESULT_LIKE)].map((m) => m[1]!).filter((n) => significant(n) >= 2);
+  return results.filter((v) => {
+    if (v.status === "superseded") return false;
+    const words = contentWords(v.name).length;
+    const hits = shared(v);
+    if (words >= 2 && hits >= 2 && hits >= words * 0.6) return true;
+    return numbers.some((n) => (significant(n) >= 3 || hits >= 2) && sameNumber(n, v.value));
+  });
 }
 
 // ------------------------------------------------------------------ records

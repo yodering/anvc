@@ -5968,7 +5968,7 @@ function NowRow({ w, goals }) {
       /* @__PURE__ */ u3("span", {
         class: `status-title${w.title ? "" : " is-empty"}`,
         children: [
-          w.source === "prompt" || w.from ? `“${w.title}”` : w.title ?? "No task stated",
+          w.from ? `“${w.title}”` : w.title ?? "No task stated",
           w.goal && goals[w.goal] && /* @__PURE__ */ u3("small", {
             children: [
               "for ",

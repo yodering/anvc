@@ -17,7 +17,8 @@ what changed between them.
 
 Agents are told when a session starts which results need a look, such as a
 locked one whose code changed since, and are shown a result when a prompt
-mentions its number.
+names it: most of its name, or its number written with a decimal point or a
+percent sign, like 0.3006 or 74.6%.
 
 `anvc whence 88.1%` says where a number came from: recorded results holding
 it, files a logged command wrote that hold it (a 0.8812 in a file matches

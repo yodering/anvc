@@ -63,7 +63,7 @@ import { codexExit, contextOutput, denyOutput, hookInput, hookRepo, noteSession,
 import { failedBefore, repeatReason } from "../../protocol/repeats";
 import { handoff } from "../../protocol/handoff";
 import { changedLines } from "../../protocol/drift";
-import { checkResult, dataMode, describe, listResults, sameNumber, type ResultView } from "../../protocol/results";
+import { checkResult, dataMode, describe, listResults, mentionedIn, type ResultView } from "../../protocol/results";
 import { catchUpOffer, dataFiles, dataLine, holdsNumbers, isDataPath, RECORD_RESULT, writtenData } from "../../protocol/catchup";
 import { anvcCommand, installLauncher, readUpdate, updateOffer } from "../../protocol/version";
 import { refreshPrePush } from "../../protocol/prepush";
@@ -76,7 +76,7 @@ import { recordsTravel } from "../../protocol/git";
 import { inRepo, metricsRoot, stateRoot } from "../../protocol/rawlog";
 import { recovery } from "../../protocol/recovery";
 import { brief, briefForAgent } from "../../protocol/brief";
-import { errorLine, similarErrors, signature } from "../../protocol/search";
+import { errorLine, networkCause, similarErrors, signature } from "../../protocol/search";
 import { sessionRows } from "../../protocol/evidence";
 import { COMMIT, isCommit, rulesContext } from "../../protocol/rules";
 import { notesBriefing } from "../../protocol/tools";
@@ -567,8 +567,10 @@ try {
     // sentence that provoked it.
     const prompt = String(payload.prompt ?? "");
     if (assist.moments.briefing && seen.has("@compacted") && !seen.has("@recovered")) recovered();
-    // System-injected text is not the user asking for something.
-    if (assist.moments.prompts && prompt && !/^\s*<(task-notification|system-reminder|local-command)/.test(prompt)) {
+    // System-injected text is not the user asking for something: a task
+    // notification, a reminder, a slash command's wrapper, or a subagent's
+    // report handed back, which opens with <agent-message>.
+    if (assist.moments.prompts && prompt && !/^\s*<[a-z][\w-]*[\s>]/i.test(prompt)) {
       const hits = withIndex((db) => relatedTo(db, prompt, MAX_ITEMS));
       // An abandoned attempt and a kept one need different headers: "we tried
       // this and dropped it" and "this is how it is done here" are opposite
@@ -585,11 +587,7 @@ try {
       if (dataMode(root).mode !== "off") {
         const all = listResults(root);
         if (all.length) {
-          const numbers = prompt.match(/\d+(?:\.\d+)?%?/g)?.filter((n) => n.replace(/\D/g, "").length >= 2) ?? [];
-          const lower = prompt.toLowerCase();
-          const mentioned = all.filter((v) => v.status !== "superseded" && !seen.has(`@record:${v.id}`)
-            && (numbers.some((n) => sameNumber(n, v.value) || sameNumber(v.value, n))
-              || v.name.toLowerCase().split(/\W+/).filter((w) => w.length > 2).every((w) => lower.includes(w))));
+          const mentioned = mentionedIn(prompt, all).filter((v) => !seen.has(`@record:${v.id}`));
           say(resultsBlock("Results this mentions:", mentioned, all));
         }
       }
@@ -633,7 +631,10 @@ try {
         const logged = before.some((r) => Date.now() - Date.parse(r.ts) < 5000);
         const times = before.length + (logged ? 0 : 1);
         if (times >= 2) {
-          lines.push(`anvc: \`${call.command.split("\n")[0]!.slice(0, 80)}\` has now failed ${times} times in this session. Before another try, check what you already ruled out, or anvc_search the error.`);
+          const cause = networkCause(call.command, output);
+          lines.push(cause
+            ? `anvc: \`${call.command.split("\n")[0]!.slice(0, 80)}\` has now failed ${times} times in this session, ${cause.replace(/^network: /, "by the network: ")}. Trying again right away is likely to hit the same block.`
+            : `anvc: \`${call.command.split("\n")[0]!.slice(0, 80)}\` has now failed ${times} times in this session. Before another try, check what you already ruled out, or anvc_search the error.`);
         }
         if (lines.length) {
           const text = lines.join("\n");

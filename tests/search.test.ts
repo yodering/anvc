@@ -68,3 +68,31 @@ test("the error line is the error, not the test runner's summary", async () => {
   expect(errorLine(out)).toBe("error: expect(received).toBe(expected) Expected: 3 Received: 6");
   expect(errorLine("all good\ndone")).toBe("done");
 });
+
+test("a traceback's error line is the exception it ended with, not its header", async () => {
+  const { errorLine } = await import("../protocol/search");
+  const traceback = [
+    "Traceback (most recent call last):",
+    '  File "<string>", line 1, in <module>',
+    '  File "/usr/lib/python3.12/json/decoder.py", line 355, in raw_decode',
+    '    raise JSONDecodeError("Expecting value", s, err.value) from None',
+    "json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)",
+  ].join("\n");
+  expect(errorLine(traceback)).toBe("json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)");
+  expect(errorLine("Traceback (most recent call last):\n  File \"run.py\", line 4\nKeyError: 'result'")).toBe("KeyError: 'result'");
+  expect(errorLine("TypeError: Cannot read properties of undefined (reading 'x')\n    at main (index.js:3:9)")).toBe("TypeError: Cannot read properties of undefined (reading 'x')");
+});
+
+test("a fetch the network refused is told apart from a command that failed on its own", async () => {
+  const { networkCause } = await import("../protocol/search");
+  const empty = "Traceback (most recent call last):\njson.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)";
+  expect(networkCause('curl -s "https://dblp.org/search/publ/api?q=x&format=json" | python3 -c "import json,sys; json.load(sys.stdin)"', empty))
+    .toBe("network: empty or non-JSON reply, likely refused from dblp.org");
+  expect(networkCause("curl -sf https://dblp.org/rec/x.bib", "curl: (22) The requested URL returned error: 429 Too Many Requests"))
+    .toBe("network: rate limited (HTTP 429) from dblp.org");
+  expect(networkCause("git clone https://github.com/a/b", "fatal: unable to access 'https://github.com/a/b/': Could not resolve host: github.com"))
+    .toBe("network: host not found from github.com");
+  // A local command can time out or print bad JSON without the network in it.
+  expect(networkCause("bun test tests/slow.test.ts", "error: Test timed out after 5000ms")).toBeNull();
+  expect(networkCause("python parse.py", empty)).toBeNull();
+});
