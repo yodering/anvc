@@ -443,6 +443,9 @@ const inside = (repo: string, path: string): string => {
   return rel;
 };
 
+/** The note on a result that names no file and no result it came from: nothing can check it later. */
+export const UNSOURCED = "It names no file in this repository, so ANVC can't check it later. If the value comes from a file, copy the file into the repository and record it again with source.";
+
 /**
  * Records a result, fingerprinting what it names. Returns the record and what
  * ANVC found: whether the value is really at the source, and anything it
@@ -459,7 +462,7 @@ export function recordResult(repo: string, given: ResultInput, actor: Actor): { 
   if (input.source?.path) {
     const path = inside(repo, input.source.path);
     const print = fingerprint(join(repo, path));
-    if (!print) notes.push(`${path} isn't here, so ANVC couldn't fingerprint it or check the value.`);
+    if (!print) notes.push(`${path} isn't in the repository, so ANVC can't check this value now or later. Copy it into the repository and record it again.`);
     const read = print && input.source.key ? readValue(join(repo, path), input.source.key) : null;
     if (input.source.key && print) {
       if (read === null) notes.push(`Couldn't find ${input.source.key} in ${path}.`);
@@ -467,7 +470,7 @@ export function recordResult(repo: string, given: ResultInput, actor: Actor): { 
       else notes.push(`Checked: ${path} → ${input.source.key} holds ${read}.`);
     }
     source = { path, ...(input.source.key ? { key: input.source.key } : {}), ...(print ? { hash: print.hash, bytes: print.bytes } : {}), ...(read !== null ? { read } : {}) };
-  }
+  } else if (!input.depends?.length && !input.derived_from?.length) notes.push(UNSOURCED);
   // The run that wrote the source, from the raw log, fills in what the agent
   // left out: the command, its settings, and the files it read.
   const made = input.source?.path ? producer(repo, inside(repo, input.source.path)) : null;

@@ -118,6 +118,23 @@ test("a dead end someone got past is not injected as a warning", async () => {
   } finally { db.close(); }
 }, 30_000);
 
+test("only a dead end an agent declared is open", () => {
+  // Measured on a research repository: all 17 of its open dead ends were saved
+  // from the raw log, 12 with no goal and 5 stamped "Delegated: ...", and the
+  // session briefing said `Still open: ""` and named a subagent's failed curl
+  // at every start for weeks.
+  const repo = gitRepo({ bare: true });
+  const declared = attempt("Try a mutex around the ref cache", "abandoned");
+  appendRecord(repo, declared);
+  appendRecord(repo, rec({ intent: {}, delta: { files: ["apps/notes.md"] }, outcome: { status: "abandoned" } }));
+  appendRecord(repo, rec({ intent: { goal: "Delegated: Canada work routes (general-purpose)" }, outcome: { status: "abandoned", errors: ["failed: curl"], recheck: null } }));
+  const db = openIndex();
+  try {
+    buildIndex(db, repo);
+    expect(openDeadEnds(db).map((h) => h.id)).toEqual([declared.id]);
+  } finally { db.close(); }
+}, 30_000);
+
 test("a record notices when the code under it has moved", async () => {
   const repo = gitRepo();
   await Bun.write(join(repo, "api.ts"), "export const x = 1;\n");

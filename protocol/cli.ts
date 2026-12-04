@@ -561,6 +561,7 @@ switch (command) {
     }
     if (raw.length) console.log(`\nraw log (private)`);
     for (const r of raw) {
+      if (r.prompt) { console.log(`  ${r.ts.slice(0, 10)}    you said: "${r.line.slice(0, 120)}"${r.more ? `   (${r.more + 1}×)` : ""}`); continue; }
       console.log(`  ${r.ts.slice(0, 10)}  ${r.ok === false ? "✗" : " "} ${r.command ? `$ ${r.command.split("\n")[0]!.slice(0, 80)}` : ""}`);
       if (r.line && r.line !== r.command) console.log(`      ${r.line.slice(0, 140)}${r.more ? `   (${r.more + 1}×)` : ""}`);
     }

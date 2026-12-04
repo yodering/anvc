@@ -5,7 +5,7 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { checkResult, describe, fingerprint, listResults, mentionedIn, readValue, recordResult, recordStatus, sameNumber, whence, type ResultView } from "../protocol/results";
+import { checkResult, describe, fingerprint, listResults, mentionedIn, readValue, recordResult, recordStatus, sameNumber, UNSOURCED, whence, type ResultView } from "../protocol/results";
 import { appendRecord } from "../protocol/record";
 import { git, gitRepo, rec, runHook, setEnv, tmp, tool, writeCapture } from "./helpers";
 
@@ -215,6 +215,30 @@ test("several results go in one call, answered in a line plus one for each that 
   ]);
   // What was given beside the list went on each.
   expect(listResults(p.repo).map((r) => [r.name, r.used_in, r.depends.map((d) => d.path)])).toContainEqual(["v6 F1", ["paper.tex Table 2"], ["d/model.py"]]);
+});
+
+test("a result with no file here is recorded, and the reply says it can't be checked later", () => {
+  const p = project();
+  // Seen on a research repository: four counts from a scratch folder came back
+  // as "Recorded 4 of 4 results; 0 match their files." and nothing said why.
+  const said = tool(p.repo, "anvc_result", {
+    command: "zcat relation2pubtator3.gz | sort -u | wc -l",
+    results: [
+      { name: "relation rows", value: "40,411,999" },
+      { name: "unique pairs", value: "10,292,428" },
+      { name: "scratch count", value: "233", source: { path: "scratch/selector.csv", key: "n" } },
+    ],
+  }, { ANVC_SESSION: "s-unsourced" });
+  const lines = said.split("\n");
+  expect(lines[0]).toBe("Recorded 3 of 3 results; 0 match their files. 2 name no file in this repository, so ANVC can't check them later. If a value comes from a file, copy the file into the repository and record it again with source.");
+  expect(lines[1]).toMatch(/^- scratch count \(\w{26}\): scratch\/selector\.csv isn't in the repository, so ANVC can't check this value now or later\. Copy it into the repository and record it again\.$/);
+  expect(lines).toHaveLength(2);
+  const one = tool(p.repo, "anvc_result", { name: "PMIDs", value: "10,208,668" }, { ANVC_SESSION: "s-unsourced" });
+  expect(one).toContain("It names no file in this repository, so ANVC can't check it later. If the value comes from a file, copy the file into the repository and record it again with source.");
+  // A file it depends on, or a result it was worked out from, is checked later.
+  const dep = recordResult(p.repo, { name: "model size", value: "3", depends: ["d/model.py"] }, agent);
+  expect(dep.notes).not.toContain(UNSOURCED);
+  expect(recordResult(p.repo, { name: "double size", value: "6", derived_from: [dep.id] }, agent).notes).not.toContain(UNSOURCED);
 });
 
 test("the briefing names a locked result whose inputs changed, and a prompt with its number brings it up", async () => {

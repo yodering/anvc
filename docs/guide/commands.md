@@ -12,7 +12,7 @@ Twenty-seven MCP tools. The agent writes records with the first one.
 | `anvc_revisions` | has this record been corrected since? Which version is current? |
 | `anvc_feedback` | report that a record was wrong, out of date, or no help |
 | `anvc_retire` | stop showing a record that's no longer true, within the project's rules |
-| `anvc_search` | has anyone seen this error, command or file before? Searches every record, the private command log and the sources agents read |
+| `anvc_search` | has anyone seen this error, command or file before? Searches every record, the private log of commands and your prompts, and the sources agents read |
 | `anvc_tried` | what was already attempted for this goal? |
 | `anvc_abandoned_touching` | what was abandoned on this path? |
 | `anvc_why` | why does this file look like this? |
@@ -41,7 +41,7 @@ bun run anvc open                  # this project's work log in the browser; --d
 bun run anvc init                  # make records travel with push and fetch; --off stops them
 bun run anvc catch-up              # bring in the sessions from before ANVC was on, and list the files that hold numbers
 bun run anvc abandoned src/api.ts  # abandoned work touching a file
-bun run anvc search "ETIMEDOUT"    # every record and the command log; a date such as 2026-10-07 keeps that day's
+bun run anvc search "ETIMEDOUT"    # every record and the log of commands and prompts; a date such as 2026-10-07 keeps that day's
 bun run anvc export --out docs/log # the records as Markdown, one page a day; private ones only with --private
 bun run anvc sources arxiv.org     # pages, searches and documents agents read; with an id, the text kept
 bun run anvc tried "cache layer"   # what was already attempted

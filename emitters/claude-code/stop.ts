@@ -24,7 +24,7 @@
  *
  * Wire it as Stop.
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { refFor } from "../../protocol/record";
 import { gitOrNull, leftBehindLine, recordsLeftBehind } from "../../protocol/git";
@@ -42,7 +42,7 @@ import { scrub } from "../../protocol/scrub";
 import { shellWord } from "../../protocol/args";
 import { anvcCommand, checkDaily, hooksBehind, managedBy, readUpdate, updateLine } from "../../protocol/version";
 import { continueOutput, continuing, hookInput, hookRepo, noticeOutput, patchPaths } from "../../protocol/agents";
-import { openItems } from "../../protocol/status";
+import { openItems, subagentsRunning } from "../../protocol/status";
 import { hitsById, printable, withIndex } from "../../protocol/query";
 
 const EDITS = new Set(["Edit", "MultiEdit", "Write", "NotebookEdit", "StrReplace"]);
@@ -112,6 +112,43 @@ function readTranscript(path: string, repo: string, cwd: string): { edited: Set<
   return { edited, checkpointed };
 }
 
+/** A final message that hands the person a decision or leaves work for later; see where it's used. */
+const OPEN = /\b(?:decisions? for you|open decisions?|(?<!per )your call|left for you|left for later|not (?:done|started) yet|still open:|up next:|next steps?:)|^[\s>*\-\d.]*\**later:/im;
+const STATUS_ITEM = /(^|__|[./:])anvc_status_item$/;
+
+const readOr = (file: string): string => { try { return readFileSync(file, "utf8").trim(); } catch { return ""; } };
+
+/**
+ * The last turn of a Claude Code session: its final text, and whether it
+ * called anvc_status_item. Read from the end, since a session resumed for
+ * weeks has a transcript of hundreds of megabytes.
+ */
+function lastTurn(path: string): { text: string; itemsAdded: boolean } | null {
+  let lines: string[];
+  try {
+    const size = statSync(path).size, from = Math.max(0, size - 512 * 1024);
+    const fd = openSync(path, "r");
+    const buf = Buffer.alloc(size - from);
+    try { readSync(fd, buf, 0, buf.length, from); } finally { closeSync(fd); }
+    lines = buf.toString("utf8").split("\n");
+  } catch { return null; }
+  let text = "", itemsAdded = false;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i]!.includes('"message"')) continue;
+    let entry: { type?: string; isSidechain?: boolean; message?: { content?: unknown } };
+    try { entry = JSON.parse(lines[i]!); } catch { continue; }
+    if (entry.isSidechain) continue;
+    const content = entry.message?.content;
+    const blocks = Array.isArray(content) ? content as Array<Record<string, unknown>> : [];
+    // The person's prompt starts the turn; a tool's result doesn't.
+    if (entry.type === "user" && (typeof content === "string" || (blocks.length && !blocks.some((b) => b.type === "tool_result")))) break;
+    if (entry.type !== "assistant") continue;
+    if (!text) text = blocks.filter((b) => b.type === "text").map((b) => String(b.text ?? "")).join("\n").trim();
+    if (blocks.some((b) => b.type === "tool_use" && STATUS_ITEM.test(String(b.name ?? "")))) itemsAdded = true;
+  }
+  return text ? { text, itemsAdded } : null;
+}
+
 /** Whether a record was already written under this session's run id. */
 function hasRecord(repo: string, session: string): boolean {
   // Either tier counts: a checkpoint kept private is still a checkpoint.
@@ -176,21 +213,38 @@ try {
   const stateDir = stateRoot();
   const marker = join(stateDir, `${session.replace(/[^\w.-]/g, "-")}.stop`);
   const asked = existsSync(marker);
+  // A last message that hands the person a decision, or leaves work for
+  // later, is asked about once a day: sessions here are resumed for weeks, so
+  // once a session was once ever. Measured on the final messages of 1,484
+  // turns in four repositories, it matched 74, and 18 of 20 drawn at random
+  // left something open; prose like "per your call" or "2 still open" was
+  // what matched wrongly before it was taken out.
+  const itemsMarker = join(stateDir, `${session.replace(/[^\w.-]/g, "-")}.items`);
+  const today = new Date().toISOString().slice(0, 10);
+  const may = assist.moments.remind && !continued;
+  const last = may && transcript && existsSync(transcript) ? lastTurn(transcript) : null;
+  const leaves = Boolean(last && OPEN.test(last.text) && !last.itemsAdded && readOr(itemsMarker) !== today);
+  // While this session's subagents run, the work isn't finished: asked then,
+  // an agent with three still reading papers had to answer that it wasn't.
+  // Nothing is marked, so a later stop asks. Shell commands run in the
+  // background aren't captured, so they can't hold it. A decision left open
+  // isn't held: it's already in front of the person, and the next stop's
+  // message usually no longer has it.
+  const due = may && edited.size > 0 && !asked && !subagentsRunning(root, session);
   // Items this session marked in progress (protocol/status.ts) are part of the
   // same one reminder: a session that recorded its work can still leave one
   // open that it finished.
-  const due = assist.moments.remind && edited.size > 0 && !asked && !continued;
   const open = due ? openItems(root, session) : [];
   const ask = due && (!checkpointed || open.length > 0);
 
   // One row per stop, asked or not, beside inject's rows. The rows answer the
   // question the week of use is for: what share of sessions that edited files
   // ended with a record, and whether asking changed it.
-  appendDaily(metricsRoot(), { event: "Stop", session, repo, edited: edited.size, checkpointed, asked: ask, ...(continued ? { continued } : {}) });
+  appendDaily(metricsRoot(), { event: "Stop", session, repo, edited: edited.size, checkpointed, asked: ask, ...(leaves ? { items: true } : {}), ...(continued ? { continued } : {}) });
 
-  if (ask) logActivity({ kind: "nudged", repo: root, session });
+  if (ask || leaves) logActivity({ kind: "nudged", repo: root, session });
 
-  if (!ask && assist.moments.notices) {
+  if (!ask && !leaves && assist.moments.notices) {
     // What anvc did since the last receipt in this session. Shown to the
     // person, not the model: Claude Code displays `systemMessage` in the
     // terminal. This is where someone learns anvc did anything at all.
@@ -228,10 +282,11 @@ try {
     }
   }
 
-  if (ask) {
+  if (ask || leaves) {
     try {
       mkdirSync(stateDir, { recursive: true });
-      writeFileSync(marker, new Date().toISOString());
+      if (ask) writeFileSync(marker, new Date().toISOString());
+      if (leaves) writeFileSync(itemsMarker, today);
     } catch {
       // Without the marker this would ask on every stop. Staying quiet is the
       // cheaper failure.
@@ -240,14 +295,19 @@ try {
     const files = edited.size === 1 ? "1 file" : `${edited.size} files`;
     const items = open.map((i) => `"${printable(i.title)}"`).join(", ");
     const marked = open.length === 1 ? `an item marked in progress: ${items}` : `${open.length} items marked in progress: ${items}`;
-    process.stdout.write(JSON.stringify(continueOutput(agent, checkpointed
+    const record = !ask ? "" : checkpointed
       ? `This session edited ${files} in ${basename(repo)} and still has ${marked}. `
         + "If one is finished, mark it done with the anvc_status_item tool. If not, there's nothing to do."
       : `This session edited ${files} in ${basename(repo)} and recorded no attempt. `
         + "The repository asks you to call the anvc_checkpoint tool (from the anvc MCP server) once an attempt is finished or abandoned: "
         + "a one-line goal, kept or abandoned, and what was ruled out on the way. "
         + (open.length ? `It also has ${marked}; mark one done with anvc_status_item when it's finished. ` : "")
-        + "If the work is still in progress, there is nothing to record yet.")));
+        + "If the work is still in progress, there is nothing to record yet.";
+    const left = leaves
+      ? "Your last message leaves the person a decision or work for later. Add each real one to Up next with the anvc_status_item tool, "
+        + "one line in your own words, so a later session sees it, and mark it done when it's settled. If none is real, there's nothing to do."
+      : "";
+    process.stdout.write(JSON.stringify(continueOutput(agent, [record, left].filter(Boolean).join("\n\n"))));
   }
 } catch (error) {
   // A broken hook must never keep a session from stopping.

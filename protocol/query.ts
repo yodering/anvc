@@ -11,7 +11,7 @@
  */
 import { Database } from "bun:sqlite";
 import { isAbsolute, join } from "node:path";
-import { readRecords, tierOf, type CheckpointRecord, type Tier } from "./record";
+import { DELEGATED, readRecords, tierOf, type CheckpointRecord, type Tier } from "./record";
 import { gitOrNull } from "./git";
 import { below, captureFiles, lastDays, readJson, readJsonl, stateRoot, writeJson } from "./rawlog";
 
@@ -509,11 +509,18 @@ export const deadEnds = (db: Database, limit = 20): Hit[] =>
  *
  * This is the shape that matters for injection. `deadEnds` stays as it is for
  * the CLI and the UI, where showing resolved history is the point.
+ *
+ * Only a dead end an agent declared counts. A turn saved from the raw log is
+ * called abandoned when its files look reverted, which is a guess, and its goal
+ * is empty or ingest's "Delegated: " stamp. Measured on a research repository:
+ * all 17 of its open dead ends were of that kind, and the briefing named a
+ * subagent's failed curl at every session start for weeks.
  */
 export const openDeadEnds = (db: Database, limit = 20): Hit[] =>
   hits(db, `SELECT * FROM records r WHERE r.status = 'abandoned' AND r.retired IS NULL
+            AND r.intent_source = 'authored' AND TRIM(r.intent) != '' AND substr(r.intent, 1, ?) != ?
             AND NOT EXISTS (SELECT 1 FROM records c WHERE c.parent = r.id AND c.status = 'kept')
-            ORDER BY r.ts DESC LIMIT ?`, limit);
+            ORDER BY r.ts DESC LIMIT ?`, DELEGATED.length, DELEGATED, limit);
 
 /**
  * Words worth searching on, from a sentence a person typed.
@@ -614,11 +621,12 @@ const namesTitle = (said: Set<string>, title: string, rare: (w: string) => boole
  * Attempts related to what the user just asked for, ranked, with the weak
  * matches cut off.
  *
- * This exists because the per-file gate cannot work: `PreToolUse` is the
- * natural place to speak about a file being opened, and Claude Code discards
- * what it returns — verified by watching a fresh session read a file with a
+ * This exists because the per-file gate couldn't work: `PreToolUse` is the
+ * natural place to speak about a file being opened, and Claude Code discarded
+ * what it returned — verified by watching a fresh session read a file with a
  * recorded dead end and receive nothing while the hook's own state file showed
- * it had produced one. `UserPromptSubmit` is the event documented to reach the
+ * it had produced one. Claude Code 2.1.336 passes it on, so a per-file gate is
+ * possible again. `UserPromptSubmit` is the event documented to reach the
  * model, and the only thing it knows is the sentence the user typed.
  *
  * So the match is on words rather than paths, which is looser, and the ranking

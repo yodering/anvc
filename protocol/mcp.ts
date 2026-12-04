@@ -22,7 +22,7 @@ import { searchRaw, searchRecords } from "./search";
 import { splitLine, whyLine } from "./blame";
 import { readPolicy } from "./policy";
 import { folderOn } from "./folders";
-import { checkResult, dataMode, describe, listResults, recordResult, recordStatus, whence, type Actor } from "./results";
+import { checkResult, dataMode, describe, listResults, recordResult, recordStatus, UNSOURCED, whence, type Actor } from "./results";
 import { checkDocument, describeRow } from "./check";
 import { runnable } from "./recheck";
 import { mainStep } from "./runs";
@@ -132,7 +132,7 @@ const TOOLS = [
   {
     name: "anvc_search",
     description:
-      "Search everything anvc holds: every record's goal, reason, errors, full output, commands and files, this repository's private log of past commands and their output, and the pages and documents agents read here. "
+      "Search everything anvc holds: every record's goal, reason, errors, full output, commands and files, this repository's private log of past commands, their output and what the person said in earlier prompts, and the pages and documents agents read here. "
       + "Use it before retrying something, and when an error looks familiar: paste the error line. Line numbers, addresses and temp paths are ignored, so the same error from another run matches. A date such as 2026-10-07 keeps what was recorded that day, and a date alone lists it.",
     inputSchema: { type: "object", properties: { query: { type: "string", description: "Words, a file path, an error message or a date." }, limit: { type: "number" } }, required: ["query"] },
   },
@@ -277,6 +277,7 @@ const TOOLS = [
     // costs every session that records: 9,001 characters became 5,781.
     description:
       "Record why you did a piece of work, when you finish it or abandon an approach. An abandoned attempt is the most valuable record: nothing else in version control keeps it. "
+      + "A claim you made that turned out wrong is one too: record it abandoned, with the claim as the goal and what showed it wrong as the why. "
       + "Write the goal in your own words, like a commit subject: what you set out to do, not what the user typed. Never include secrets, personal details, or anything the user would not put in a commit message. "
       + ALONGSIDE,
     inputSchema: {
@@ -576,18 +577,21 @@ function callTool(name: string, args: Record<string, unknown>): string {
     case "anvc_search": {
       const query = String(args.query ?? "");
       const records = withIndex((db) => searchRecords(db, query, limit));
-      const raw = searchRaw(activityRepo, query, Math.min(limit, 8));
+      // Only the session Claude Code names: runId's fallback guesses the newest
+      // session here, and with two open it would hide the other one's prompt.
+      const raw = searchRaw(activityRepo, query, Math.min(limit, 8), undefined, process.env.ANVC_SESSION ?? process.env.CLAUDE_CODE_SESSION_ID);
       const kept = sourcesSection(activityRepo, query);
       if (!records.length && !raw.length && !kept) {
-        return `Nothing matched "${query}" in any record, in this repository's command log or in what agents read here. That means these words were not found, not that nothing was tried.`;
+        return `Nothing matched "${query}" in any record, in this repository's log of commands and prompts or in what agents read here. That means these words were not found, not that nothing was tried.`;
       }
       const parts: string[] = [];
       if (records.length) {
         parts.push(render(records, "").split("\n\n").map((block, i) => `${block}\n  matched in: ${records[i]!.matched.join(", ") || "record"}`).join("\n\n"));
       }
       if (raw.length) {
-        parts.push(`From the command log (private, not records):\n${raw.map((r) =>
-          `  ${r.ts.slice(0, 16).replace("T", " ")} ${r.agent}${r.ok === false ? " · failed" : ""}: ${r.command ? `$ ${r.command.split("\n")[0]!.slice(0, 120)}` : ""}${
+        parts.push(`From the private log of commands and prompts (not records):\n${raw.map((r) => r.prompt
+          ? `  ${r.ts.slice(0, 16).replace("T", " ")} the person said: "${r.line.slice(0, 200)}"${r.more ? ` (seen ${r.more + 1} times)` : ""}`
+          : `  ${r.ts.slice(0, 16).replace("T", " ")} ${r.agent}${r.ok === false ? " · failed" : ""}: ${r.command ? `$ ${r.command.split("\n")[0]!.slice(0, 120)}` : ""}${
             r.line && r.line !== r.command ? `\n    ${r.line.slice(0, 200)}` : ""}${r.more ? ` (seen ${r.more + 1} times)` : ""}`).join("\n")}`);
       }
       if (kept) parts.push(kept);
@@ -682,7 +686,7 @@ function callTool(name: string, args: Record<string, unknown>): string {
       // Many results in one call answer in a line, plus one for each that
       // needs a look: thirty three-line replies filled the person's screen.
       const { results, ...shared } = args;
-      let recorded = 0, matched = 0;
+      let recorded = 0, matched = 0, unsourced = 0;
       const problems: string[] = [];
       for (const item of results as unknown[]) {
         const r = { ...shared, ...(item && typeof item === "object" ? item : {}) } as Record<string, unknown>;
@@ -690,13 +694,17 @@ function callTool(name: string, args: Record<string, unknown>): string {
           const done = save(r);
           recorded++;
           if (done.notes.some((n) => n.startsWith("Checked: "))) matched++;
-          const needs = done.notes.filter((n) => !/^(Checked: |Command taken from the log|Depends on, from)/.test(n));
+          if (done.notes.includes(UNSOURCED)) unsourced++;
+          const needs = done.notes.filter((n) => n !== UNSOURCED && !/^(Checked: |Command taken from the log|Depends on, from)/.test(n));
           if (needs.length) problems.push(`- ${r.name} (${done.id}): ${needs.join(" ")}`);
         } catch (error) {
           problems.push(`- ${String(r.name ?? "a result")}: not recorded. ${error instanceof Error ? error.message : String(error)}`);
         }
       }
-      return [`Recorded ${recorded} of ${(results as unknown[]).length} results; ${matched} match their files.`, ...problems].join("\n");
+      // Said once for the call: one line for each repeated the same sentence.
+      const none = unsourced ? ` ${unsourced} name${unsourced === 1 ? "s" : ""} no file in this repository, so ANVC can't check ${unsourced === 1 ? "it" : "them"} later. `
+        + "If a value comes from a file, copy the file into the repository and record it again with source." : "";
+      return [`Recorded ${recorded} of ${(results as unknown[]).length} results; ${matched} match their files.${none}`, ...problems].join("\n");
     }
     case "anvc_results": {
       if (dataMode(repo).mode === "off") return "Keeping track of results is off for this project.";

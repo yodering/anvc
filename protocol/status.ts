@@ -203,6 +203,28 @@ function doingSince(rows: CaptureEvent[], root: string): string | null {
   return ran ? `Running \`${firstLine(ran.command!).slice(0, 80)}\`` : null;
 }
 
+/**
+ * The subagents in `rows`, in time order, that are still running. The last
+ * start or stop of each wins: a subagent resumed after it stopped is running
+ * again, where a set of stopped ids called it done. An interrupted one never
+ * sends its stop, so its own calls going quiet say it's over.
+ */
+function running(rows: CaptureEvent[], now: number): CaptureEvent[] {
+  const last = new Map<string, CaptureEvent>();
+  for (const r of rows) if (r.agent_id && (r.event === "SubagentStart" || r.event === "SubagentStop")) last.set(r.agent_id, r);
+  return [...last.values()].filter((r) => {
+    if (r.event !== "SubagentStart") return false;
+    const own = rows.filter((o) => o.agent_id === r.agent_id);
+    return !(own.length > 1 && now - Date.parse(own.at(-1)!.ts) > LIVE_MS);
+  });
+}
+
+/** How many of a session's subagents are still running, from the last two days of the raw log. */
+export function subagentsRunning(root: string, session: string, now = Date.now()): number {
+  const rows = captureRows(root, undefined, lastDays(2, now)).filter((r) => r.session_id === session).sort((a, b) => a.ts.localeCompare(b.ts));
+  return running(rows.slice(rows.findLastIndex((r) => r.event === "SessionEnd") + 1), now).length;
+}
+
 function working(root: string, items: Item[], now: number, db?: Database): Working[] {
   const rows = captureRows(root, undefined, lastDays(2, now)).filter((r) => r.session_id).sort((a, b) => a.ts.localeCompare(b.ts));
   const doing = items.filter((i) => i.state === "doing").sort((a, b) => b.since.localeCompare(a.since));
@@ -234,12 +256,8 @@ function working(root: string, items: Item[], now: number, db?: Database): Worki
         agent, subagent: null, session, since: asked?.ts ?? list[0]!.ts, live: true, from: null,
       });
     }
-    const stopped = new Set(list.filter((r) => r.event === "SubagentStop").map((r) => r.agent_id));
     const claimed = new Set(list.map((r) => r.tool_use_id).filter((id): id is string => Boolean(id)));
-    for (const start of list.filter((r) => r.event === "SubagentStart" && r.agent_id && !stopped.has(r.agent_id))) {
-      // An interrupted subagent never sends its stop; its own calls going quiet say it's over.
-      const own = list.filter((r) => r.agent_id === start.agent_id);
-      if (own.length > 1 && now - Date.parse(own.at(-1)!.ts) > LIVE_MS) continue;
+    for (const start of running(list, now)) {
       // The parent's call may not have been in its session file yet when the
       // subagent started, so a start captured without its task looks again.
       let task = start.delegated ?? null;
@@ -295,7 +313,8 @@ export function taskGiven(transcript: string, type: string | null, claimed: Set<
 /** Where finished work is: see standing(). */
 type Stand = "uncommitted" | "local" | "main" | "pushed" | "released" | "unknown";
 const STAND_LABELS: Record<Stand, string> = {
-  uncommitted: "Not committed", local: "Only on this computer", main: "In main", pushed: "Pushed", released: "Released", unknown: "Commit not found",
+  // Unknown says nothing: a record that wrote no files has no commit to find.
+  uncommitted: "Not committed", local: "Only on this computer", main: "In main", pushed: "Pushed", released: "Released", unknown: "",
 };
 
 export interface Finished {
@@ -440,7 +459,7 @@ function lines(s: Status, session: string | null, now: number): { now: string[];
     }),
     done: s.done.map((f) => {
       const where = f.stands === null ? "marked done" : f.stands === "released" && f.tag ? `released in ${f.tag}` : STAND_LABELS[f.stands].toLowerCase();
-      return `- ${ago(f.ts, now)}: ${quote(f.title, f.from)}${goal(f.goal)} (${where})`;
+      return `- ${ago(f.ts, now)}: ${quote(f.title, f.from)}${goal(f.goal)}${where ? ` (${where})` : ""}`;
     }),
     next: s.next.map((i) => `- ${quote(i.title, i.from)}${goal(i.goal)}, id ${i.id}`),
   };

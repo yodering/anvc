@@ -9,7 +9,7 @@
  * another run, another day or another machine still matches.
  */
 import type { Database } from "bun:sqlite";
-import { ftsQuery, hitsById, type Hit } from "./query";
+import { ftsQuery, hitsById, ownWords, type Hit } from "./query";
 import { captureRows } from "./rawlog";
 
 /** An error or command with the parts that change between runs taken out. */
@@ -98,26 +98,39 @@ export interface RawHit {
   /** The line of output that matched, or the command when the command did. */
   line: string;
   ok: boolean | null;
+  /** The line is from what the person said, not a command or its output. */
+  prompt?: boolean;
   /** How many other times the same thing appears, collapsed into this one. */
   more: number;
 }
 
 /**
- * Commands and output in this repository's raw log matching every term, and
+ * Commands, output and the person's prompts in this repository's raw log matching every term, and
  * from the dates in the query if it names any, newest first, with repeats of
  * the same error collapsed.
  */
-export function searchRaw(root: string, query: string, limit = 10, captureDir?: string): RawHit[] {
+export function searchRaw(root: string, query: string, limit = 10, captureDir?: string, asking?: string): RawHit[] {
   const { rest, dates } = datesIn(query);
   const words = terms(rest);
   if (!words.length && !dates.length) return [];
   const found = new Map<string, RawHit>();
-  for (const row of captureRows(root, captureDir)) {
-    if ((!row.command && !row.output) || !onDates(row.ts, dates)) continue;
-    const whole = signature(`${row.command ?? ""}\n${row.output ?? ""}`);
+  const rows = captureRows(root, captureDir);
+  // The prompt the searching session is answering is the question, not
+  // something said earlier: in a live run it was the only prompt found. A
+  // subagent's report or a task notification after it isn't the person's.
+  const current = asking ? rows.filter((r) => r.session_id === asking && r.event === "UserPromptSubmit" && r.prompt && ownWords(r.prompt).trim())
+    .sort((a, b) => a.ts.localeCompare(b.ts)).at(-1) : undefined;
+  for (const row of rows) {
+    if (row === current) continue;
+    // What the person said, without what they pasted or the harness put in
+    // their turn: an idea from an earlier session was in the log and never found.
+    const said = row.event === "UserPromptSubmit" && row.prompt ? ownWords(row.prompt).trim() : "";
+    if ((!row.command && !row.output && !said) || !onDates(row.ts, dates)) continue;
+    const whole = signature(said || `${row.command ?? ""}\n${row.output ?? ""}`);
     if (!words.every((w) => whole.includes(w))) continue;
-    const line = (row.output ?? "").split("\n").find((l) => words.some((w) => signature(l).includes(w)))?.trim()
-      ?? row.command ?? "";
+    const match = (said || row.output || "").split("\n").find((l) => words.some((w) => signature(l).includes(w)))?.trim();
+    // A dictated prompt is one long line, so it's cut around the word.
+    const line = said ? around(match ?? said, words) : match ?? row.command ?? "";
     const key = signature(`${row.command ?? ""}|${line}`);
     const seen = found.get(key);
     if (seen) {
@@ -127,10 +140,24 @@ export function searchRaw(root: string, query: string, limit = 10, captureDir?: 
     }
     found.set(key, {
       ts: row.ts, session: row.session_id, agent: row.agent ?? "claude-code",
-      command: row.command, line: line.slice(0, 240), ok: row.ok, more: 0,
+      command: row.command, line: line.slice(0, 240), ok: row.ok, more: 0, ...(said ? { prompt: true } : {}),
     });
   }
-  return [...found.values()].sort((a, b) => b.ts.localeCompare(a.ts)).slice(0, limit);
+  // The person's words first, and never more than half: newer command output
+  // that named the same word filled every place, and the prompt went unseen.
+  const hits = [...found.values()].sort((a, b) => b.ts.localeCompare(a.ts));
+  const spoken = hits.filter((h) => h.prompt).slice(0, Math.ceil(limit / 2));
+  return [...spoken, ...hits.filter((h) => !h.prompt)].slice(0, limit);
+}
+
+/** Up to 200 characters of `text` around the first of `words` in it. */
+function around(text: string, words: string[]): string {
+  if (text.length <= 200) return text;
+  const lower = text.toLowerCase();
+  const places = words.map((w) => lower.indexOf(w)).filter((i) => i >= 0);
+  const at = places.length ? Math.min(...places) : 0;
+  const from = Math.max(0, at - 80), to = Math.min(text.length, from + 200);
+  return `${from ? "…" : ""}${text.slice(from, to).trim()}${to < text.length ? "…" : ""}`;
 }
 
 /**

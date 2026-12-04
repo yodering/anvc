@@ -253,7 +253,10 @@ interface UpdateState {
   error?: string;
 }
 
-const updateFile = () => join(stateHome(), "update.json");
+// A development checkout keeps its own: it counts commits where the plugin
+// tracks a release, and its daily check wrote over the plugin's, dropping the
+// release and the clock it settles by, so the plugin never updated.
+const updateFile = () => join(stateHome(), managedBy() === "git" ? "update-git.json" : "update.json");
 
 export function readUpdate(home = HOME): UpdateState | null {
   let state = readJson<UpdateState | null>(updateFile(), null);

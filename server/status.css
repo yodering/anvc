@@ -17,7 +17,7 @@
 .status-meta { flex: none; color: var(--muted); font-size: 14px; font-variant-numeric: tabular-nums; }
 /* The pill's colours are in ui.css, shared with the goals' status. */
 .status-stand { min-width: 11.5em; padding: 1px 8px; }
-.status-stand.is-none { visibility: hidden; }
+.status-stand.is-none, .status-stand.is-unknown { visibility: hidden; }
 .status-stand.is-main { color: var(--ink); border-color: var(--muted); }
 .status-actions { flex: none; display: flex; gap: 2px; align-self: center; margin: -5px -6px -5px 0; }
 .status-actions .icon-button { width: 28px; height: 28px; }

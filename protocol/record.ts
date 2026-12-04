@@ -22,6 +22,8 @@ import { redactSecrets } from "./scrub";
 export const ENVELOPE_VERSION = 0 as const;
 export const MAX_RECORD_BYTES = 64 * 1024;
 export const MAX_PROMPT_BYTES = 8 * 1024;
+/** The goal ingest gives a turn saved from the raw log that delegated work. */
+export const DELEGATED = "Delegated: ";
 export const MAX_ACTIONS = 1000;
 /**
  * Bounds on `outcome.errors`, so it cannot push a record past the 64 KiB cap.

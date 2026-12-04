@@ -215,6 +215,24 @@ export function captureRows(repo: string, root?: string, days?: string[], mentio
 }
 
 /**
+ * When a session other than `session` last did anything in this repository,
+ * or `session` itself with `own`, from the newest day file that has one.
+ */
+export function lastWorkedOn(repo: string, session: string, { own = false, root }: { own?: boolean; root?: string } = {}): string | null {
+  const here = isRepo(repo);
+  for (const file of captureFiles(repo, root).sort((a, b) => basename(b).localeCompare(basename(a)))) {
+    let last: string | null = null;
+    // Its own rows name it, so only those are parsed: a session resumed after
+    // weeks reads back that far.
+    for (const row of readJsonl<CaptureEvent>(file, own ? [session] : undefined)) {
+      if ((row.session_id === session) === own && here(row.repo) && (!last || row.ts > last)) last = row.ts;
+    }
+    if (last) return last;
+  }
+  return null;
+}
+
+/**
  * How much of a command's output to keep.
  *
  * Generous on purpose. This is the layer that lets someone resolve, months

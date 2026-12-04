@@ -49,6 +49,48 @@ test("the raw log is searched too, with repeats of one error collapsed", async (
   expect(hits[0]!.line).toContain("ETIMEDOUT");
 });
 
+test("what the person said in an earlier prompt is found, and pasted text isn't theirs", async () => {
+  const { dir } = repo();
+  const root = tmp("anvc-search-cap-");
+  // Seen on a research repository: the person had said "masking" in an
+  // earlier session, and search found nothing because it skipped prompts.
+  writeCapture(dir, [
+    { event: "UserPromptSubmit", ts: new Date(Date.now() - 86_400_000).toISOString(), prompt: "ok and what about masking\nthe rare entities during training?" },
+    { event: "UserPromptSubmit", ts: new Date().toISOString(), prompt: "summarize this <pasted_content id=\"a\">masking is a technique</pasted_content>" },
+  ], root);
+  const hits = searchRaw(dir, "masking", 10, root);
+  expect(hits).toHaveLength(1);
+  expect(hits[0]).toMatchObject({ command: null, prompt: true, line: "ok and what about masking" });
+
+  // There, newer command output naming it filled every place, and a dictated
+  // prompt is one long line with the word far from its start.
+  const long = `${"so basically what I keep thinking about is the history of the field and ".repeat(4)}I mentioned masking once, skipping the steps in between`;
+  writeCapture(dir, [
+    { event: "UserPromptSubmit", ts: new Date(Date.now() - 2 * 86_400_000).toISOString(), prompt: long },
+    ...Array.from({ length: 10 }, (_, i) => ({ tool: "Bash", command: `grep -n masking paper${i}.txt`, output: `${i}: causal attention masking` })),
+  ], root);
+  const mixed = searchRaw(dir, "masking", 8, root);
+  expect(mixed.filter((h) => h.prompt)).toHaveLength(2);
+  expect(mixed[0]!.prompt).toBe(true);
+  expect(mixed).toHaveLength(8);
+  expect(mixed.find((h) => h.line.includes("mentioned masking once"))?.line.startsWith("…")).toBe(true);
+});
+
+test("the prompt the searching session is answering isn't found as something said earlier", () => {
+  const { dir } = repo();
+  const root = tmp("anvc-search-cap-");
+  // In a live run the agent searched for what the person had called a check,
+  // and the only prompt that came back was the question it was answering.
+  writeCapture(dir, [
+    { session_id: "s1", event: "UserPromptSubmit", ts: new Date(Date.now() - 60_000).toISOString(), prompt: "I call the input check zanzibar" },
+    { session_id: "s1", event: "UserPromptSubmit", ts: new Date(Date.now() - 1_000).toISOString(), prompt: "what did I call the input check?" },
+    // A subagent's report comes back as a prompt row of its own.
+    { session_id: "s1", event: "UserPromptSubmit", ts: new Date().toISOString(), prompt: "<agent-message from=\"a1\">the input check is done</agent-message>" },
+  ], root);
+  expect(searchRaw(dir, "input check", 10, root, "s1").map((h) => h.line)).toEqual(["I call the input check zanzibar"]);
+  expect(searchRaw(dir, "input check", 10, root, "s2")).toHaveLength(2);
+});
+
 test("a date in the query keeps what was recorded that day, and a date alone lists it", () => {
   const { dir } = repo();
   appendRecord(dir, record({ ts: "2026-10-07T12:00:00.000Z" }), { tier: "private" });

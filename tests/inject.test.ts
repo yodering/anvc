@@ -354,9 +354,27 @@ test("compaction re-briefs the agent, in the same session", async () => {
   // used to say nothing precisely then.
   expect(at("compact").context).toContain("Cache the ref index");
   expect(at("clear").context).toContain("Cache the ref index");
-  expect(at("resume").context).toContain("Cache the ref index");
+  // Resume restores the transcript with what was said in it. Said again, a
+  // research session resumed for weeks held four briefings in one request.
+  expect(at("resume").context).toBeNull();
   // `fork` is the fifth documented matcher and the one we had not heard of.
   expect(at("fork").context).toContain("Cache the ref index");
+}, 60_000);
+
+test("a dead end opens the first three sessions, then waits until it's named", async () => {
+  const { repo, state } = fixture();
+  appendRecord(repo, abandoned("Cache the ref index", "goes stale after any write", ["server/api.ts"]));
+  const start = (session: string) => inject("SessionStart", { session_id: session, cwd: repo, source: "startup" }, state).context ?? "";
+  for (const session of ["a", "b", "c"]) expect(start(session)).toContain("Cache the ref index");
+  // Measured in one repository: one dead end opened 16 sessions in a day.
+  expect(start("d")).not.toContain("Cache the ref index");
+  // A subagent starts with an empty context and gets no prompt of the
+  // person's, so it's told every time.
+  const sub = inject("SubagentStart", { session_id: "d", cwd: repo, agent_id: "a1", agent_type: "general-purpose" }, state).context;
+  expect(sub).toContain("Cache the ref index");
+  // A prompt that names it still gets it.
+  const asked = inject("UserPromptSubmit", { session_id: "d", cwd: repo, prompt: "why did caching the ref index go stale?" }, state).context;
+  expect(asked).toContain("Cache the ref index");
 }, 60_000);
 
 test("session start says what worked, not only what failed", async () => {

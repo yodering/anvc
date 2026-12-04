@@ -5908,7 +5908,7 @@ var STANDS = {
   main: "In main",
   pushed: "Pushed",
   released: "Released",
-  unknown: "Commit not found"
+  unknown: ""
 };
 function day2(ts) {
   const d = new Date(ts);

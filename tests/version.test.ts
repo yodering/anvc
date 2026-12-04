@@ -83,7 +83,7 @@ test.skipIf(process.platform === "win32")("the daily check starts without a shel
   const env: Record<string, string | undefined> = { ...process.env, ANVC_STATE_HOME: join(dir, "state") };
   delete env.ANVC_NO_UPDATE_NOTICE;
   Bun.spawnSync(["bun", "-e", `import { checkDaily } from ${JSON.stringify(join(home, "protocol", "version.ts"))}; checkDaily();`], { cwd: dir, env });
-  expect(existsSync(join(dir, "state", "update.json"))).toBe(true);
+  expect(existsSync(join(dir, "state", "update-git.json"))).toBe(true);
   // The check runs in the background, where a shell would have run the name by now.
   await Bun.sleep(1000);
   expect(existsSync(join(dir, "ran"))).toBe(false);
@@ -105,6 +105,19 @@ esac
   expect(updatePlugin()).toEqual({ from: "0.1.0", to: "0.2.0" });
   expect(readFileSync(calls, "utf8").trim().split("\n"))
     .toEqual(["plugin list --json", "plugin marketplace update anvc", "plugin update anvc@anvc", "plugin list --json"]);
+});
+
+test("a git checkout keeps its update state apart from the plugin's on the same computer", async () => {
+  const home = tmp("anvc-shared-");
+  setEnv({ ANVC_STATE_HOME: home });
+  // The plugin's state as it saved it: a release first seen days ago, settling.
+  const plugin = { checked: "2026-12-03T22:24:00.525Z", behind: 0, changes: [], latest: "0.4.13", since: "2026-11-30T16:38:55.282Z" };
+  writeJson(join(home, "update.json"), plugin);
+  // A development checkout's check wrote over it, dropping the release and
+  // its clock, so on this computer the plugin stayed on 0.4.12.
+  const { copy } = await upstream();
+  checkForUpdate(copy);
+  expect(JSON.parse(readFileSync(join(home, "update.json"), "utf8"))).toEqual(plugin);
 });
 
 test("the plugin is told when a newer release is out, and not when it's on it", () => {

@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { brief, briefText } from "../protocol/brief";
 import { buildIndex, openIndex } from "../protocol/query";
 import { appendRecord, ulid } from "../protocol/record";
-import { git, gitRepo, rec, runHook, tmp } from "./helpers";
+import { git, gitRepo, rec, runHook, tmp, writeCapture } from "./helpers";
 
 const at = (daysAgo: number) => new Date(Date.now() - daysAgo * 86_400_000);
 const record = (goal: string, status: "kept" | "abandoned", when: Date) => rec({
@@ -45,10 +45,39 @@ test("after a gap of days, the agent's session starts with what happened meanwhi
   const state = tmp("anvc-brief-state-");
   const root = git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir").replace(/\/\.git$/, "");
   // The last session here was twelve days ago.
+  writeCapture(root, [{ session_id: "earlier", event: "UserPromptSubmit", ts: at(12).toISOString(), prompt: "check the cache" }]);
+  const start = (session: string, source: string) => runHook("inject", "SessionStart", { session_id: session, cwd: dir, source }, { ANVC_ACTIVITY_DIR: activity, ANVC_STATE_DIR: state })
+    ?.hookSpecificOutput.additionalContext as string | undefined;
+  expect(start("now", "startup")).toContain("since this repository was last worked on, 12 days ago: 2 attempts recorded, 1 abandoned");
+  // A compacted session was here all along, so it has no gap to hear about.
+  expect(start("now", "compact")).not.toContain("last worked on");
+});
+
+test("a session resumed after days hears what happened since it was last here, once", async () => {
+  const dir = repo();
+  const env = { ANVC_ACTIVITY_DIR: tmp("anvc-brief-act-"), ANVC_STATE_DIR: tmp("anvc-brief-state-") };
+  const root = git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir").replace(/\/\.git$/, "");
+  const start = (source: string) => runHook("inject", "SessionStart", { session_id: "weeks", cwd: dir, source }, env)
+    ?.hookSpecificOutput.additionalContext as string | undefined ?? "";
+  start("startup");
+  // Its transcript comes back, but not what others did while it was away:
+  // in a research repository, sessions were resumed for weeks.
+  writeCapture(root, [{ session_id: "weeks", event: "UserPromptSubmit", ts: at(12).toISOString(), prompt: "check the cache" }]);
+  expect(start("resume")).toContain("since this session was last here, 12 days ago: 2 attempts recorded, 1 abandoned");
+  writeCapture(root, [{ session_id: "weeks", event: "UserPromptSubmit", ts: new Date().toISOString(), prompt: "go on" }]);
+  expect(start("resume")).toBe("");
+});
+
+test("the gap runs from the last thing another session did here", async () => {
+  const dir = repo();
+  const activity = tmp("anvc-brief-act-");
+  const root = git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir").replace(/\/\.git$/, "");
+  // A record was last injected twelve days ago, and a session resumed for
+  // weeks kept working here until yesterday: that is no gap.
   mkdirSync(activity, { recursive: true });
   writeFileSync(join(activity, `${at(12).toISOString().slice(0, 10)}.jsonl`),
     JSON.stringify({ ts: at(12).toISOString(), kind: "injected", repo: root, session: "earlier", records: [] }) + "\n");
-  const out = runHook("inject", "SessionStart", { session_id: "now", cwd: dir, source: "startup" }, { ANVC_ACTIVITY_DIR: activity, ANVC_STATE_DIR: state });
-  const text = out!.hookSpecificOutput.additionalContext as string;
-  expect(text).toContain("since this repository was last worked on, 12 days ago: 2 attempts recorded, 1 abandoned");
+  writeCapture(root, [{ session_id: "earlier", tool: "Edit", path: join(root, "a.ts"), ts: at(1).toISOString() }]);
+  const out = runHook("inject", "SessionStart", { session_id: "now", cwd: dir, source: "startup" }, { ANVC_ACTIVITY_DIR: activity, ANVC_STATE_DIR: tmp("anvc-brief-state-") });
+  expect(out!.hookSpecificOutput.additionalContext).not.toContain("last worked on");
 });

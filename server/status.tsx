@@ -10,7 +10,7 @@ import { Icon, TitleForm, useLive, type Save } from "./widgets";
 import "./status.css";
 
 const STANDS: Record<NonNullable<Finished["stands"]>, string> = {
-  uncommitted: "Not committed", local: "Only on this computer", main: "In main", pushed: "Pushed", released: "Released", unknown: "Commit not found",
+  uncommitted: "Not committed", local: "Only on this computer", main: "In main", pushed: "Pushed", released: "Released", unknown: "",
 };
 
 /** "14:02" today, "Yesterday", or "28 Sep". */

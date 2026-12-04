@@ -9,7 +9,7 @@
 import { gitOrNull } from "./git";
 import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { appendRecord, canonical, contentUlid, readRecords, MAX_RECORD_BYTES, type Action, type CheckpointRecord } from "./record";
+import { appendRecord, canonical, contentUlid, readRecords, DELEGATED, MAX_RECORD_BYTES, type Action, type CheckpointRecord } from "./record";
 import { shellPaths } from "./shell-paths";
 import { headTail, inRepo, isRepo } from "./rawlog";
 import { failureLine } from "./search";
@@ -212,10 +212,16 @@ export function toRecords(
       .map(([, rel]) => rel!))];
     // Abandoned when every file this turn wrote is still uncommitted: the work
     // never reached history. A turn that wrote nothing is not abandoned, it is
-    // simply a read or shell turn.
-    const abandoned = relative.length > 0 && (opts.fresh
-      ? relative.every((p) => !dirty.has(p) && !gitOrNull(repo, ["log", "-1", "--format=%H", `--since=${turn[0]!.ts}`, "--", p]))
-      : relative.every((p) => dirty.has(p)));
+    // simply a read or shell turn. A file git ignores is never dirty and never
+    // committed, so it looks put back whatever happened to it, and it decides
+    // nothing: all 17 of a research repository's dead ends were files in an
+    // ignored folder.
+    // git quotes a name past ASCII unless told not to, and it never matched.
+    const ignored = new Set((relative.length ? gitOrNull(repo, ["-c", "core.quotePath=false", "check-ignore", "--", ...relative]) ?? "" : "").split("\n").filter(Boolean));
+    const tracked = relative.filter((p) => !ignored.has(p));
+    const abandoned = tracked.length > 0 && (opts.fresh
+      ? tracked.every((p) => !dirty.has(p) && !gitOrNull(repo, ["log", "-1", "--format=%H", `--since=${turn[0]!.ts}`, "--", p]))
+      : tracked.every((p) => dirty.has(p)));
 
     // Nothing was changed and nothing failed: there is no work here to record,
     // only a turn that happened. Measured on this repository, five of nineteen
@@ -245,7 +251,7 @@ export function toRecords(
       // not a captured user prompt. It is the only statement of intent a
       // scraped turn can honestly carry.
       intent: delegations.length
-        ? { goal: `Delegated: ${delegations.join("; ")}`.slice(0, 200) }
+        ? { goal: `${DELEGATED}${delegations.join("; ")}`.slice(0, 200) }
         : {},
       actions: actions.slice(0, 1000),
       delta: relative.length ? { files: relative } : undefined,

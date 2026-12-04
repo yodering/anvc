@@ -51,9 +51,9 @@ export function briefText(b: Brief): string {
 }
 
 /** The short form an agent gets after a gap. */
-export function briefForAgent(b: Brief): string | null {
+export function briefForAgent(b: Brief, away = "this repository was last worked on"): string | null {
   if (!b.attempts && !b.open.length) return null;
-  const lines = [`anvc: since this repository was last worked on, ${days(b.since)} days ago: ${b.attempts} attempt${b.attempts === 1 ? "" : "s"} recorded, ${b.abandoned} abandoned.`];
+  const lines = [`anvc: since ${away}, ${days(b.since)} days ago: ${b.attempts} attempt${b.attempts === 1 ? "" : "s"} recorded, ${b.abandoned} abandoned.`];
   if (b.open.length) lines.push(`  Still open: ${b.open.slice(0, 2).map((o) => `"${o.goal.replace(/\s+/g, " ").slice(0, 70)}"`).join(", ")}.`);
   if (b.stale) lines.push(`  ${b.stale} of ${b.parts} part descriptions are older than their code; check before trusting them.`);
   return lines.join("\n");

@@ -36,7 +36,9 @@ others haven't been tested yet. `anvc init` adds the same lines without the
 rest of setup.
 
 In Claude Code, ANVC shows the agent past work without being asked: a short
-list of open dead ends when a session starts, a record when your prompt uses
+list of the dead ends agents recorded, at the start of the first three sessions
+after each one (a resumed session isn't told again, since its transcript
+already has it), a record when your prompt uses
 most of its title, and an earlier failure when a command fails the same way or
 is about to run again after failing in another session. A failure the network
 caused, such as a site refusing requests, is named as one and stops the command
@@ -53,8 +55,9 @@ switched off in Settings, under Your agent.
   finished recently and where it stands (not committed, only on this
   computer, in main, pushed or released), and what's up next. The agent adds
   an item to Up next when you ask for something it won't start right away,
-  and marks items doing and done with `anvc_status_item`. You can add, edit,
-  reorder and drop them on the page.
+  and marks items doing and done with `anvc_status_item`. If it ends a turn
+  by leaving you a decision or work for later, ANVC asks it once a day to add
+  those too. You can add, edit, reorder and drop them on the page.
 - **Goals** holds the project's goals and sub-goals, each To do, In progress,
   Done or Dropped. The agent changes them with `anvc_goal` and links the
   attempts it records to the sub-goal they served. Every change is a new

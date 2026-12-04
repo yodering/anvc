@@ -91,6 +91,24 @@ test("an edit put back before the session ended is abandoned", async () => {
   expect(readRecord(r.dir, ref!.ref).outcome.status).toBe("abandoned");
 });
 
+test("a file git ignores can't say the work was put back", async () => {
+  const r = repo();
+  // Ignored files are never dirty and never committed, so every turn that
+  // wrote only them read as reverted: all 17 of a research repository's dead
+  // ends came from apps/, listed in .git/info/exclude.
+  writeFileSync(join(r.dir, ".git", "info", "exclude"), "apps/\n");
+  Bun.spawnSync(["mkdir", "-p", join(r.dir, "apps")]);
+  // Named past ASCII too: git quotes such a name unless told not to.
+  writeFileSync(join(r.dir, "apps", "résumé.md"), "kept here on purpose\n");
+  r.write([
+    { session_id: "s5", event: "UserPromptSubmit", ts: ago(5), prompt: "write notes" },
+    { session_id: "s5", event: "PostToolUse", ts: ago(4), tool: "Write", path: join(r.dir, "apps", "résumé.md") },
+  ]);
+  autosave(r.dir, { session: "s5" });
+  const [ref] = listRecords(r.dir);
+  expect(readRecord(r.dir, ref!.ref).outcome.status).toBe("kept");
+});
+
 // Skipped on Windows: a read-only folder doesn't stop git writing into it there.
 test.skipIf(process.platform === "win32")("a turn that couldn't be stored is logged and tried again next time", async () => {
   const r = repo();

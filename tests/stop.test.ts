@@ -15,7 +15,7 @@ import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { appendRecord, ulid, type CheckpointRecord } from "../protocol/record";
-import { gitRepo, tmp } from "./helpers";
+import { gitRepo, tmp, writeCapture } from "./helpers";
 
 const STOP = resolve(import.meta.dir, "../emitters/claude-code/stop.ts");
 
@@ -145,4 +145,79 @@ test("every stop is counted, so the share of sessions that checkpointed can be r
     ["Stop", 1, false, true, false],
     ["Stop", 1, true, false, true],
   ]);
+}, 60_000);
+
+test("the ask waits while this session's subagents are still running", async () => {
+  const { repo, state } = fixture();
+  const path = await transcript(state, [edit(repo, "lit/reading-list.md")]);
+  const payload = { session_id: "s1", cwd: repo, transcript_path: path };
+  const now = () => new Date().toISOString();
+  // Seen on a research repository: three agents were still reading papers
+  // when the stop asked for a record, and the agent had to answer that the
+  // work wasn't finished.
+  writeCapture(repo, [
+    { session_id: "s1", event: "SubagentStart", agent_id: "a1", agent_type: "general-purpose", ts: now() },
+    { session_id: "s1", event: "SubagentStart", agent_id: "a2", agent_type: "general-purpose", ts: now() },
+    { session_id: "s1", event: "SubagentStop", agent_id: "a2", ts: now() },
+    // Resumed after it stopped, so running again.
+    { session_id: "s1", event: "SubagentStart", agent_id: "a2", agent_type: "general-purpose", ts: now() },
+  ]);
+  expect(stop(payload, state).decision).toBeNull();
+  writeCapture(repo, [{ session_id: "s1", event: "SubagentStop", agent_id: "a1", ts: now() }]);
+  expect(stop(payload, state).decision).toBeNull();
+  writeCapture(repo, [{ session_id: "s1", event: "SubagentStop", agent_id: "a2", ts: now() }]);
+  expect(stop(payload, state).decision?.decision).toBe("block");
+}, 60_000);
+
+/** A transcript whose last turn ends with `text`, after the given calls. */
+async function ending(dir: string, text: string, calls: Call[] = []): Promise<string> {
+  const path = await transcript(dir, calls);
+  await writeFile(path, readFileSync(path, "utf8") + JSON.stringify({
+    type: "assistant", isSidechain: false, message: { role: "assistant", content: [{ type: "text", text }] },
+  }) + "\n");
+  return path;
+}
+
+test("a last message that leaves the person a decision is asked about once a day", async () => {
+  const { repo, state } = fixture();
+  // Seen on a research repository: five things were left for the person over
+  // several turns, and none reached Up next, so the next session had none.
+  const path = await ending(state, "Rewrote section 3.\n\n**Decisions for you:**\n1. Apply edits 1–5?\n2. L19: Version A or B?");
+  const payload = { session_id: "s1", cwd: repo, transcript_path: path };
+  const first = stop(payload, state);
+  expect(first.decision?.decision).toBe("block");
+  expect(first.decision?.reason).toContain("anvc_status_item");
+  expect(first.decision?.reason).not.toContain("anvc_checkpoint");
+  expect(stop({ ...payload, stop_hook_active: true }, state).decision).toBeNull();
+  expect(stop(payload, state).decision).toBeNull();
+}, 60_000);
+
+test("a decision already put in Up next, or prose that only sounds like one, isn't asked about", async () => {
+  const { repo, state } = fixture();
+  const added = await ending(state, "**Decision for you:** start Gate 0 now?", [{ name: "mcp__anvc__anvc_status_item", input: { title: "Decide whether to start Gate 0" } }]);
+  expect(stop({ session_id: "s1", cwd: repo, transcript_path: added }, state).decision).toBeNull();
+  // All three were in real final messages, and none leaves anything open.
+  for (const [i, text] of ["Per your call, the 11% stays the headline.", "On our log: 56 attempts, 2 still open, 11 connected.", "Mutable half deferred behind M5."].entries()) {
+    const path = await ending(state, text);
+    expect(stop({ session_id: `p${i}`, cwd: repo, transcript_path: path }, state).decision).toBeNull();
+  }
+}, 60_000);
+
+test("a decision left open is asked about while subagents run, and the record waits", async () => {
+  const { repo, state } = fixture();
+  // Held, the decision was lost: the next stop's message no longer had it.
+  const path = await ending(state, "**Decisions for you:** push now, or after the readers report?", [edit(repo, "a.ts")]);
+  writeCapture(repo, [{ session_id: "s1", event: "SubagentStart", agent_id: "a1", agent_type: "general-purpose", ts: new Date().toISOString() }]);
+  const said = stop({ session_id: "s1", cwd: repo, transcript_path: path }, state).decision;
+  expect(said?.reason).toContain("anvc_status_item");
+  expect(said?.reason).not.toContain("anvc_checkpoint");
+}, 60_000);
+
+test("edits with no record and a decision left open are asked about in one message", async () => {
+  const { repo, state } = fixture();
+  const path = await ending(state, "**Still open:** should I push?", [edit(repo, "a.ts")]);
+  const said = stop({ session_id: "s1", cwd: repo, transcript_path: path }, state).decision;
+  expect(said?.decision).toBe("block");
+  expect(said?.reason).toContain("anvc_checkpoint");
+  expect(said?.reason).toContain("anvc_status_item");
 }, 60_000);

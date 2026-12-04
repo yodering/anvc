@@ -2231,7 +2231,7 @@ kbd {
 .goal-status.is-done, .status-stand.is-pushed, .status-stand.is-released {
   color: var(--kept); border-color: color-mix(in srgb, var(--kept) 55%, transparent); background: var(--kept-bg);
 }
-.goal-status.is-dropped, .status-stand.is-unknown { color: var(--faint); border-style: dashed; }
+.goal-status.is-dropped { color: var(--faint); border-style: dashed; }
 
 /* ------------------------------------------------------------ project tabs
    Each tab's heading is the tab itself, so the sections' own headings go;

@@ -104,6 +104,10 @@ test("in progress: running sessions and subagents with what each is on, and item
     // Interrupted: no stop, and its own calls went quiet.
     { session_id: "live", event: "SubagentStart", agent_id: "a3", agent_type: "Explore", ts: ago(50 * MIN) },
     { session_id: "live", tool: "Read", agent_id: "a3", ts: ago(45 * MIN) },
+    // Stopped, then resumed: running again.
+    { session_id: "live", event: "SubagentStart", agent_id: "a4", agent_type: "general-purpose", delegated: "Check the citations", ts: ago(20 * MIN) },
+    { session_id: "live", event: "SubagentStop", agent_id: "a4", ts: ago(15 * MIN) },
+    { session_id: "live", event: "SubagentStart", agent_id: "a4", agent_type: "general-purpose", delegated: "Check the citations", ts: ago(2 * MIN) },
     { session_id: "ended", event: "UserPromptSubmit", prompt: "rename the flag", ts: ago(10 * MIN) },
     { session_id: "ended", event: "SessionEnd", ts: ago(2 * MIN) },
     { session_id: "quiet", event: "UserPromptSubmit", prompt: "old work", ts: ago(120 * MIN) },
@@ -120,7 +124,8 @@ test("in progress: running sessions and subagents with what each is on, and item
   expect(rows).toContainEqual(["Codex", null, "Add the Status section", "item", true]);
   expect(rows).toContainEqual(["Claude Code", null, "Port to Tauri", "item", false]);
   expect(rows).toContainEqual(["You", null, "Review the README", "item", false]);
-  expect(s.now).toHaveLength(5);
+  expect(rows).toContainEqual(["Claude Code", "general-purpose", "Check the citations", "task", true]);
+  expect(s.now).toHaveLength(6);
   expect(s.now.find((w) => w.item === doing.id)!.session).toBe("doer");
 
   const text = statusText(s, "live");
@@ -258,6 +263,9 @@ test("done recently says where each kept attempt's work stands", () => {
   const again = Object.fromEntries(readStatus(repo).done.map((f) => [f.id, f.stands]));
   expect([again[inMain], again[pushed], again[released]]).toEqual(["pushed", "pushed", "main"]);
   expect(statusText(readStatus(repo))).toContain("- just now: Tagged work (in main)");
+  // Work that wrote no files has no commit to find. "(commit not found)" next
+  // to "(not committed)" read as two words for one state.
+  expect(statusText(readStatus(repo))).toContain("- just now: Talked it through\n");
 }, 60_000);
 
 test("done recently shows a kept attempt that carries a map, and leaves out a map written on its own", () => {

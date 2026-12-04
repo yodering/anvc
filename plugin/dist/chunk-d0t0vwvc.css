@@ -579,7 +579,7 @@
   padding: 1px 8px;
 }
 
-.status-stand.is-none {
+.status-stand.is-none, .status-stand.is-unknown {
   visibility: hidden;
 }
 
@@ -5581,7 +5581,7 @@ kbd {
   background: var(--kept-bg);
 }
 
-.goal-status.is-dropped, .status-stand.is-unknown {
+.goal-status.is-dropped {
   color: var(--faint);
   border-style: dashed;
 }

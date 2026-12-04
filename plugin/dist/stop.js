@@ -2,7 +2,7 @@
 // @bun
 
 // emitters/claude-code/stop.ts
-import { appendFileSync as appendFileSync4, existsSync as existsSync11, mkdirSync as mkdirSync13, readFileSync as readFileSync12, writeFileSync as writeFileSync12 } from "fs";
+import { appendFileSync as appendFileSync4, closeSync as closeSync5, existsSync as existsSync11, mkdirSync as mkdirSync13, openSync as openSync5, readFileSync as readFileSync12, readSync as readSync5, statSync as statSync9, writeFileSync as writeFileSync12 } from "fs";
 import { basename as basename6, dirname as dirname9, join as join20, resolve as resolve7 } from "path";
 
 // protocol/localonly.ts
@@ -243,6 +243,19 @@ function captureRows(repo, root, days, mentions) {
   const here = isRepo(repo);
   return captureFiles(repo, root, days).flatMap((file) => readJsonl(file, mentions)).filter((row) => here(row.repo));
 }
+function lastWorkedOn(repo, session, { own = false, root } = {}) {
+  const here = isRepo(repo);
+  for (const file of captureFiles(repo, root).sort((a, b) => basename(b).localeCompare(basename(a)))) {
+    let last = null;
+    for (const row of readJsonl(file, own ? [session] : undefined)) {
+      if (row.session_id === session === own && here(row.repo) && (!last || row.ts > last))
+        last = row.ts;
+    }
+    if (last)
+      return last;
+  }
+  return null;
+}
 var MAX_OUTPUT = 16 * 1024;
 function trimOutput(text, cap = MAX_OUTPUT) {
   const kept = collapse(text);
@@ -300,7 +313,7 @@ function collapse(text) {
 // package.json
 var package_default = {
   name: "anvc",
-  version: "0.4.13",
+  version: "0.4.14",
   private: true,
   type: "module",
   scripts: {
@@ -614,7 +627,7 @@ function hooksBehind(repo, agent) {
   const entry = installs().find((i) => i.agent === agent && same(i.repo)) ?? installs().find((i) => i.repo === GLOBAL && i.agent === agent);
   return !entry || entry.hooks < HOOKS_REVISION;
 }
-var updateFile = () => join3(stateHome(), "update.json");
+var updateFile = () => join3(stateHome(), managedBy() === "git" ? "update-git.json" : "update.json");
 function readUpdate(home = HOME) {
   let state = readJson(updateFile(), null);
   if (!state)
@@ -1082,6 +1095,7 @@ function findSecrets(text) {
 var ENVELOPE_VERSION = 0;
 var MAX_RECORD_BYTES = 64 * 1024;
 var MAX_PROMPT_BYTES = 8 * 1024;
+var DELEGATED = "Delegated: ";
 var MAX_ACTIONS = 1000;
 var MAX_ERRORS = 20;
 var MAX_ERROR_BYTES = 512;
@@ -2327,8 +2341,9 @@ var abandonedTouching = (db, path, limit = 10) => hits(db, `SELECT r.* FROM reco
 var deadEnds = (db, limit = 20) => hits(db, `SELECT * FROM records WHERE status = 'abandoned' AND (TRIM(intent) != '' OR TRIM(COALESCE(errors, '')) != '')
             ORDER BY ts DESC LIMIT ?`, limit);
 var openDeadEnds = (db, limit = 20) => hits(db, `SELECT * FROM records r WHERE r.status = 'abandoned' AND r.retired IS NULL
+            AND r.intent_source = 'authored' AND TRIM(r.intent) != '' AND substr(r.intent, 1, ?) != ?
             AND NOT EXISTS (SELECT 1 FROM records c WHERE c.parent = r.id AND c.status = 'kept')
-            ORDER BY r.ts DESC LIMIT ?`, limit);
+            ORDER BY r.ts DESC LIMIT ?`, DELEGATED.length, DELEGATED, limit);
 var STOPWORDS = new Set("about after also because been before could would should there their them this that with from have what when which will your please make check just like into over more some only need want know does done give take look find fix".split(" "));
 var searchTerms = (text) => [...new Set((text.toLowerCase().match(/[a-z][a-z0-9_-]{3,}/g) ?? []).filter((w) => !STOPWORDS.has(w)))].slice(0, 12);
 var ownWords = (prompt) => prompt.replace(/<(pasted_content|agent-message|system-reminder|task-notification|local-command-\w+)\b[^>]*>[\s\S]*?(?:<\/\1\b[^>]*>|$)/g, " ");
@@ -2683,21 +2698,27 @@ function searchRecords(db, query, limit = 10) {
     return onDates(hit.ts, dates) ? [{ ...hit, matched }] : [];
   }).slice(0, limit);
 }
-function searchRaw(root, query, limit = 10, captureDir) {
+function searchRaw(root, query, limit = 10, captureDir, asking) {
   const { rest, dates } = datesIn(query);
   const words = terms(rest);
   if (!words.length && !dates.length)
     return [];
   const found = new Map;
-  for (const row of captureRows(root, captureDir)) {
-    if (!row.command && !row.output || !onDates(row.ts, dates))
+  const rows = captureRows(root, captureDir);
+  const current = asking ? rows.filter((r) => r.session_id === asking && r.event === "UserPromptSubmit" && r.prompt && ownWords(r.prompt).trim()).sort((a, b) => a.ts.localeCompare(b.ts)).at(-1) : undefined;
+  for (const row of rows) {
+    if (row === current)
       continue;
-    const whole = signature(`${row.command ?? ""}
+    const said = row.event === "UserPromptSubmit" && row.prompt ? ownWords(row.prompt).trim() : "";
+    if (!row.command && !row.output && !said || !onDates(row.ts, dates))
+      continue;
+    const whole = signature(said || `${row.command ?? ""}
 ${row.output ?? ""}`);
     if (!words.every((w) => whole.includes(w)))
       continue;
-    const line = (row.output ?? "").split(`
-`).find((l) => words.some((w) => signature(l).includes(w)))?.trim() ?? row.command ?? "";
+    const match = (said || row.output || "").split(`
+`).find((l) => words.some((w) => signature(l).includes(w)))?.trim();
+    const line = said ? around(match ?? said, words) : match ?? row.command ?? "";
     const key = signature(`${row.command ?? ""}|${line}`);
     const seen = found.get(key);
     if (seen) {
@@ -2713,10 +2734,22 @@ ${row.output ?? ""}`);
       command: row.command,
       line: line.slice(0, 240),
       ok: row.ok,
-      more: 0
+      more: 0,
+      ...said ? { prompt: true } : {}
     });
   }
-  return [...found.values()].sort((a, b) => b.ts.localeCompare(a.ts)).slice(0, limit);
+  const hits = [...found.values()].sort((a, b) => b.ts.localeCompare(a.ts));
+  const spoken = hits.filter((h) => h.prompt).slice(0, Math.ceil(limit / 2));
+  return [...spoken, ...hits.filter((h) => !h.prompt)].slice(0, limit);
+}
+function around(text, words) {
+  if (text.length <= 200)
+    return text;
+  const lower = text.toLowerCase();
+  const places = words.map((w) => lower.indexOf(w)).filter((i) => i >= 0);
+  const at = places.length ? Math.min(...places) : 0;
+  const from = Math.max(0, at - 80), to = Math.min(text.length, from + 200);
+  return `${from ? "\u2026" : ""}${text.slice(from, to).trim()}${to < text.length ? "\u2026" : ""}`;
 }
 function similarErrors(db, line, limit = 3) {
   const words = terms(line).filter((w) => w.length > 2);
@@ -3299,6 +3332,7 @@ var inside = (repo, path) => {
     throw new Error(`${path} is not inside the repository`);
   return rel;
 };
+var UNSOURCED = "It names no file in this repository, so ANVC can't check it later. If the value comes from a file, copy the file into the repository and record it again with source.";
 function recordResult(repo, given, actor) {
   let input = given;
   const notes = [];
@@ -3313,7 +3347,7 @@ function recordResult(repo, given, actor) {
     const path = inside(repo, input.source.path);
     const print = fingerprint(join11(repo, path));
     if (!print)
-      notes.push(`${path} isn't here, so ANVC couldn't fingerprint it or check the value.`);
+      notes.push(`${path} isn't in the repository, so ANVC can't check this value now or later. Copy it into the repository and record it again.`);
     const read = print && input.source.key ? readValue(join11(repo, path), input.source.key) : null;
     if (input.source.key && print) {
       if (read === null)
@@ -3324,7 +3358,8 @@ function recordResult(repo, given, actor) {
         notes.push(`Checked: ${path} \u2192 ${input.source.key} holds ${read}.`);
     }
     source = { path, ...input.source.key ? { key: input.source.key } : {}, ...print ? { hash: print.hash, bytes: print.bytes } : {}, ...read !== null ? { read } : {} };
-  }
+  } else if (!input.depends?.length && !input.derived_from?.length)
+    notes.push(UNSOURCED);
   const made = input.source?.path ? producer(repo, inside(repo, input.source.path)) : null;
   if (made?.command && !input.command) {
     input = { ...input, command: made.command.split(`
@@ -4383,7 +4418,10 @@ ${event.output}`);
       }
     }
     const relative = [...new Set([...written].map((p) => [p, toRepo(p)]).filter(([p, rel]) => rel !== null && (!guessed.has(p) || existsSync7(p) || gitOrNull(repo, ["log", "-1", "--format=%H", "--all", "--", rel]))).map(([, rel]) => rel))];
-    const abandoned = relative.length > 0 && (opts.fresh ? relative.every((p) => !dirty.has(p) && !gitOrNull(repo, ["log", "-1", "--format=%H", `--since=${turn[0].ts}`, "--", p])) : relative.every((p) => dirty.has(p)));
+    const ignored = new Set((relative.length ? gitOrNull(repo, ["-c", "core.quotePath=false", "check-ignore", "--", ...relative]) ?? "" : "").split(`
+`).filter(Boolean));
+    const tracked = relative.filter((p) => !ignored.has(p));
+    const abandoned = tracked.length > 0 && (opts.fresh ? tracked.every((p) => !dirty.has(p) && !gitOrNull(repo, ["log", "-1", "--format=%H", `--since=${turn[0].ts}`, "--", p])) : tracked.every((p) => dirty.has(p)));
     if (!relative.length && !failures.length && !delegations.length)
       continue;
     records.push({
@@ -4391,7 +4429,7 @@ ${event.output}`);
       id: contentUlid([session, turn[0].ts, prompt], new Date(turn[0].ts).getTime()),
       anchor: head ? { kind: "commit", oid: head } : { kind: "blob", oid: "0".repeat(40) },
       session: { agent: turn[0].agent ?? "claude-code", run_id: session },
-      intent: delegations.length ? { goal: `Delegated: ${delegations.join("; ")}`.slice(0, 200) } : {},
+      intent: delegations.length ? { goal: `${DELEGATED}${delegations.join("; ")}`.slice(0, 200) } : {},
       actions: actions.slice(0, 1000),
       delta: relative.length ? { files: relative } : undefined,
       outcome: {
@@ -6140,6 +6178,22 @@ function doingSince(rows, root) {
   const ran = own.findLast((r) => r.tool === "Bash" && r.command && commandKey(r.command));
   return ran ? `Running \`${firstLine2(ran.command).slice(0, 80)}\`` : null;
 }
+function running(rows, now) {
+  const last = new Map;
+  for (const r of rows)
+    if (r.agent_id && (r.event === "SubagentStart" || r.event === "SubagentStop"))
+      last.set(r.agent_id, r);
+  return [...last.values()].filter((r) => {
+    if (r.event !== "SubagentStart")
+      return false;
+    const own = rows.filter((o) => o.agent_id === r.agent_id);
+    return !(own.length > 1 && now - Date.parse(own.at(-1).ts) > LIVE_MS);
+  });
+}
+function subagentsRunning(root, session, now = Date.now()) {
+  const rows = captureRows(root, undefined, lastDays(2, now)).filter((r) => r.session_id === session).sort((a, b) => a.ts.localeCompare(b.ts));
+  return running(rows.slice(rows.findLastIndex((r) => r.event === "SessionEnd") + 1), now).length;
+}
 function working(root, items, now, db) {
   const rows = captureRows(root, undefined, lastDays(2, now)).filter((r) => r.session_id).sort((a, b) => a.ts.localeCompare(b.ts));
   const doing = items.filter((i) => i.state === "doing").sort((a, b) => b.since.localeCompare(a.since));
@@ -6176,12 +6230,8 @@ function working(root, items, now, db) {
         from: null
       });
     }
-    const stopped = new Set(list.filter((r) => r.event === "SubagentStop").map((r) => r.agent_id));
     const claimed = new Set(list.map((r) => r.tool_use_id).filter((id) => Boolean(id)));
-    for (const start of list.filter((r) => r.event === "SubagentStart" && r.agent_id && !stopped.has(r.agent_id))) {
-      const own = list.filter((r) => r.agent_id === start.agent_id);
-      if (own.length > 1 && now - Date.parse(own.at(-1).ts) > LIVE_MS)
-        continue;
+    for (const start of running(list, now)) {
       let task = start.delegated ?? null;
       if (!task && start.transcript && delegations) {
         const found = taskGiven(start.transcript, start.agent_type ?? null, claimed);
@@ -6249,7 +6299,7 @@ var STAND_LABELS = {
   main: "In main",
   pushed: "Pushed",
   released: "Released",
-  unknown: "Commit not found"
+  unknown: ""
 };
 var DONE = 10;
 var HOUR = 3600000;
@@ -6343,7 +6393,7 @@ function lines(s, session, now) {
     }),
     done: s.done.map((f) => {
       const where = f.stands === null ? "marked done" : f.stands === "released" && f.tag ? `released in ${f.tag}` : STAND_LABELS[f.stands].toLowerCase();
-      return `- ${ago2(f.ts, now)}: ${quote(f.title, f.from)}${goal(f.goal)} (${where})`;
+      return `- ${ago2(f.ts, now)}: ${quote(f.title, f.from)}${goal(f.goal)}${where ? ` (${where})` : ""}`;
     }),
     next: s.next.map((i) => `- ${quote(i.title, i.from)}${goal(i.goal)}, id ${i.id}`)
   };
@@ -6535,6 +6585,57 @@ function readTranscript2(path, repo, cwd) {
   }
   return { edited, checkpointed };
 }
+var OPEN = /\b(?:decisions? for you|open decisions?|(?<!per )your call|left for you|left for later|not (?:done|started) yet|still open:|up next:|next steps?:)|^[\s>*\-\d.]*\**later:/im;
+var STATUS_ITEM = /(^|__|[./:])anvc_status_item$/;
+var readOr2 = (file) => {
+  try {
+    return readFileSync12(file, "utf8").trim();
+  } catch {
+    return "";
+  }
+};
+function lastTurn(path) {
+  let lines;
+  try {
+    const size = statSync9(path).size, from = Math.max(0, size - 512 * 1024);
+    const fd = openSync5(path, "r");
+    const buf = Buffer.alloc(size - from);
+    try {
+      readSync5(fd, buf, 0, buf.length, from);
+    } finally {
+      closeSync5(fd);
+    }
+    lines = buf.toString("utf8").split(`
+`);
+  } catch {
+    return null;
+  }
+  let text = "", itemsAdded = false;
+  for (let i = lines.length - 1;i >= 0; i--) {
+    if (!lines[i].includes('"message"'))
+      continue;
+    let entry;
+    try {
+      entry = JSON.parse(lines[i]);
+    } catch {
+      continue;
+    }
+    if (entry.isSidechain)
+      continue;
+    const content = entry.message?.content;
+    const blocks = Array.isArray(content) ? content : [];
+    if (entry.type === "user" && (typeof content === "string" || blocks.length && !blocks.some((b) => b.type === "tool_result")))
+      break;
+    if (entry.type !== "assistant")
+      continue;
+    if (!text)
+      text = blocks.filter((b) => b.type === "text").map((b) => String(b.text ?? "")).join(`
+`).trim();
+    if (blocks.some((b) => b.type === "tool_use" && STATUS_ITEM.test(String(b.name ?? ""))))
+      itemsAdded = true;
+  }
+  return text ? { text, itemsAdded } : null;
+}
 function hasRecord(repo, session) {
   const prefixes = ["shared", "private"].map((t) => refFor(session, 1, t).replace(/\/\d+$/, "/"));
   return Boolean(gitOrNull(repo, ["for-each-ref", "--count=1", "--format=%(refname)", ...prefixes]));
@@ -6587,13 +6688,18 @@ try {
   const stateDir = stateRoot();
   const marker = join20(stateDir, `${session.replace(/[^\w.-]/g, "-")}.stop`);
   const asked = existsSync11(marker);
-  const due = assist.moments.remind && edited.size > 0 && !asked && !continued;
+  const itemsMarker = join20(stateDir, `${session.replace(/[^\w.-]/g, "-")}.items`);
+  const today = new Date().toISOString().slice(0, 10);
+  const may = assist.moments.remind && !continued;
+  const last = may && transcript && existsSync11(transcript) ? lastTurn(transcript) : null;
+  const leaves = Boolean(last && OPEN.test(last.text) && !last.itemsAdded && readOr2(itemsMarker) !== today);
+  const due = may && edited.size > 0 && !asked && !subagentsRunning(root, session);
   const open = due ? openItems(root, session) : [];
   const ask = due && (!checkpointed || open.length > 0);
-  appendDaily(metricsRoot(), { event: "Stop", session, repo, edited: edited.size, checkpointed, asked: ask, ...continued ? { continued } : {} });
-  if (ask)
+  appendDaily(metricsRoot(), { event: "Stop", session, repo, edited: edited.size, checkpointed, asked: ask, ...leaves ? { items: true } : {}, ...continued ? { continued } : {} });
+  if (ask || leaves)
     logActivity({ kind: "nudged", repo: root, session });
-  if (!ask && assist.moments.notices) {
+  if (!ask && !leaves && assist.moments.notices) {
     const seenFile = join20(stateDir, `${session.replace(/[^\w.-]/g, "-")}.receipt`);
     let since = "";
     try {
@@ -6631,17 +6737,24 @@ try {
       process.stdout.write(JSON.stringify(notice));
     }
   }
-  if (ask) {
+  if (ask || leaves) {
     try {
       mkdirSync13(stateDir, { recursive: true });
-      writeFileSync12(marker, new Date().toISOString());
+      if (ask)
+        writeFileSync12(marker, new Date().toISOString());
+      if (leaves)
+        writeFileSync12(itemsMarker, today);
     } catch {
       process.exit(0);
     }
     const files = edited.size === 1 ? "1 file" : `${edited.size} files`;
     const items = open.map((i) => `"${printable(i.title)}"`).join(", ");
     const marked = open.length === 1 ? `an item marked in progress: ${items}` : `${open.length} items marked in progress: ${items}`;
-    process.stdout.write(JSON.stringify(continueOutput(agent, checkpointed ? `This session edited ${files} in ${basename6(repo)} and still has ${marked}. ` + "If one is finished, mark it done with the anvc_status_item tool. If not, there's nothing to do." : `This session edited ${files} in ${basename6(repo)} and recorded no attempt. ` + "The repository asks you to call the anvc_checkpoint tool (from the anvc MCP server) once an attempt is finished or abandoned: " + "a one-line goal, kept or abandoned, and what was ruled out on the way. " + (open.length ? `It also has ${marked}; mark one done with anvc_status_item when it's finished. ` : "") + "If the work is still in progress, there is nothing to record yet.")));
+    const record = !ask ? "" : checkpointed ? `This session edited ${files} in ${basename6(repo)} and still has ${marked}. ` + "If one is finished, mark it done with the anvc_status_item tool. If not, there's nothing to do." : `This session edited ${files} in ${basename6(repo)} and recorded no attempt. ` + "The repository asks you to call the anvc_checkpoint tool (from the anvc MCP server) once an attempt is finished or abandoned: " + "a one-line goal, kept or abandoned, and what was ruled out on the way. " + (open.length ? `It also has ${marked}; mark one done with anvc_status_item when it's finished. ` : "") + "If the work is still in progress, there is nothing to record yet.";
+    const left = leaves ? "Your last message leaves the person a decision or work for later. Add each real one to Up next with the anvc_status_item tool, " + "one line in your own words, so a later session sees it, and mark it done when it's settled. If none is real, there's nothing to do." : "";
+    process.stdout.write(JSON.stringify(continueOutput(agent, [record, left].filter(Boolean).join(`
+
+`))));
   }
 } catch (error) {
   try {

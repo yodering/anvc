@@ -29,9 +29,9 @@
  * `UserPromptSubmit` and `SessionStart` are confirmed against a live agent to
  * reach the model. `PreToolUse` knows exactly which file is about to be
  * opened, but a fresh session once read a file with a recorded dead end and
- * saw none of the block this hook produced. A 2.1.282 transcript since stores
- * that output as an attachment, which suggests it now arrives; whether the
- * model saw it was not checked (docs/decisions/2026-09-25-yodermon-trial.md).
+ * saw none of the block this hook produced (docs/decisions/2026-09-25-yodermon-trial.md).
+ * It arrives now: in a 2.1.336 session the agent was given the commit rules
+ * this hook returns before `git commit`, in its own context.
  *
  * `SubagentStart` is the other half, and it is the one that was missing. A
  * subagent starts with a fresh, isolated context window — no parent
@@ -73,7 +73,7 @@ import { readAssist, type Moment } from "../../protocol/assist";
 import { goalsBrief, readGoals } from "../../protocol/goals";
 import { noteFolder } from "../../protocol/folders";
 import { recordsTravel } from "../../protocol/git";
-import { inRepo, metricsRoot, stateRoot } from "../../protocol/rawlog";
+import { inRepo, lastWorkedOn, metricsRoot, stateRoot } from "../../protocol/rawlog";
 import { recovery } from "../../protocol/recovery";
 import { brief, briefForAgent } from "../../protocol/brief";
 import { errorLine, networkCause, similarErrors, signature } from "../../protocol/search";
@@ -418,9 +418,27 @@ try {
   // it can act on. It stays searchable, and stuck detection, where the
   // matching error is the evidence, doesn't go through here.
   const unseen = (hits: Hit[]) => hits.filter((hit) => hit.source === "authored" && !hit.retired && !hit.retires && !seen.has(`@record:${hit.id}`));
-  /** What a session or a subagent starts with: the open dead ends, and what stands. */
-  const briefing = (db: Database) => [
-    block("Attempts that agents stopped here, and that nobody fixed since:", unseen(openDeadEnds(db, MAX_ITEMS))),
+  // Dead ends the session start already gave three other sessions. After that
+  // they come up when a prompt names them, a command repeats or a search finds
+  // them: in one repository the same dead end opened 16 sessions in a day.
+  const toldThrice = (): Set<string> => {
+    const sessions = new Map<string, Set<string>>();
+    for (const row of readActivity({ repo: root, kinds: ["injected"] })) {
+      if (row.via !== "SessionStart" || row.session === session) continue;
+      for (const id of row.records ?? []) (sessions.get(id) ?? sessions.set(id, new Set()).get(id)!).add(row.session);
+    }
+    return new Set([...sessions].filter(([, told]) => told.size >= 3).map(([id]) => id));
+  };
+  /**
+   * What a session or a subagent starts with: the open dead ends, and what
+   * stands. A subagent is given every dead end, since no prompt of the
+   * person's reaches it to name one.
+   */
+  const briefing = (db: Database, told = new Set<string>()) => [
+    // Filtered before the limit: ones already said in this context used up
+    // the three slots and left the block with one or none.
+    block("Attempts that agents stopped here, and that nobody fixed since:",
+      unseen(openDeadEnds(db, 999)).filter((hit) => !told.has(hit.id)).slice(0, MAX_ITEMS)),
     block("Recent work that still stands:", unseen(redToGreen(db, 2))),
   ];
 
@@ -457,7 +475,7 @@ try {
     //
     // Same budget as a session briefing, because a subagent's context is
     // smaller than its parent's, not larger.
-    for (const part of withIndex(briefing)) say(part);
+    for (const part of withIndex((db) => briefing(db))) say(part);
   } else if (event === "SessionStart") {
     // Compaction is the moment this matters most and the one we were silent
     // for. An agent that has just been compacted has lost its tool outputs and
@@ -466,8 +484,11 @@ try {
     // back into a dead end it already walked. Treating it as "already briefed"
     // because the session id is unchanged got that exactly backwards.
     //
-    // `clear`, `resume` and `fork` are the same shape: the context is gone,
-    // the session id is not.
+    // `clear` and `fork` are the same shape: the context is gone, the session
+    // id is not. `resume` is the other shape: Claude Code restores the
+    // transcript with everything this hook said in it, so what's claimed is
+    // still in the context. Forgotten on resume, the briefing went in again
+    // each time, and one request in a research repository held four copies.
     const source = String(payload.source ?? "startup");
     // The anvc command runs whichever copy started a session last, so after
     // an update it runs the new one. Someone who set up before there was a
@@ -481,15 +502,26 @@ try {
     if (source === "startup" && assist.moments.autosave) {
       try { autosave(root, { except: session }); } catch { /* next start tries again */ }
     }
-    const reentry = source === "compact" || source === "clear" || source === "resume" || source === "fork";
+    const reentry = source === "compact" || source === "clear" || source === "fork";
     if (reentry) seen.forget();
     if (source === "compact" && !silent) recovered();
+
+    // After a gap of days, what happened while this agent was away. A new
+    // session was away since another session last did something here; it ran
+    // from the last record injected into one, which stood still while a
+    // resumed session worked for weeks. A resumed session gets its transcript
+    // back but not what others did meanwhile, so it was away since it last
+    // did something itself. One compacted or cleared was here all along.
+    const since = silent ? null : source === "startup" ? lastWorkedOn(root, session)
+      : source === "resume" ? lastWorkedOn(root, session, { own: true }) : null;
+    const gap = since && Date.now() - Date.parse(since) > GAP_MS
+      ? withIndex((db) => briefForAgent(brief(db, repo, since), source === "resume" ? "this session was last here" : undefined)) : null;
 
     if (!silent && !seen.has("@session")) {
       // Dead ends alone have almost nothing to say on a real log — on this
       // repository only one record in twenty-one is abandoned. What currently
       // works is the other half, and an agent has no other way to learn it.
-      const parts = withIndex(briefing);
+      const parts = withIndex((db) => briefing(db, toldThrice()));
       // One line every session, whether or not anything matched: an agent that
       // has not been told what anvc can answer does not ask it. Measured on the
       // research: people "can't even get my agents to properly read the
@@ -517,10 +549,6 @@ try {
       // Work another session left mid-flight, from this agent or another one.
       // Records cover what an agent chose to save; this covers the rest.
       const left = withIndex((db) => handoff(root, session, { db }));
-      // After a gap of days, what happened while this agent was away.
-      const last = readActivity({ repo: root, kinds: ["injected"] }).filter((r) => r.session !== session).at(-1);
-      const gap = last && Date.now() - Date.parse(last.ts) > GAP_MS
-        ? withIndex((db) => briefForAgent(brief(db, repo, last.ts))) : null;
       // A fresh clone fetches no records and has none of its own yet, so this
       // is said whatever the count; nothing else would say why the team's
       // records are missing.
@@ -558,7 +586,7 @@ try {
       const update = updateOffer(readUpdate());
       if (update) say(update.text, [], update.said);
       seen.add("@session");
-    }
+    } else say(gap);
   } else if (event === "UserPromptSubmit") {
     // An event confirmed to reach the model; see the note at the top.
     //
